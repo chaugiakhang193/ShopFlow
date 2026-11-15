@@ -1,10 +1,12 @@
 import {
   Controller,
   Get,
-  Logger,
+  Inject,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import type { Boundary } from '@shopflow/boundary';
 import { DataSource } from 'typeorm';
+import { BOUNDARY } from '../observability/tokens.js';
 
 export interface HealthStatus {
   status: 'ok';
@@ -13,19 +15,19 @@ export interface HealthStatus {
 
 @Controller('health')
 export class HealthController {
-  private readonly logger = new Logger(HealthController.name);
-
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    @Inject(BOUNDARY) private readonly boundary: Boundary,
+  ) {}
 
   @Get()
   async check(): Promise<HealthStatus> {
     try {
-      await this.dataSource.query('SELECT 1');
-    } catch (error) {
-      this.logger.error(
-        'Database health check failed',
-        error instanceof Error ? error.stack : String(error),
+      await this.boundary.call('postgres.ping', {}, () =>
+        this.dataSource.query('SELECT 1'),
       );
+    } catch (error) {
+      // boundary.call has already logged the failure with its stack.
       throw new ServiceUnavailableException(
         { status: 'error', database: 'down' },
         { cause: error },

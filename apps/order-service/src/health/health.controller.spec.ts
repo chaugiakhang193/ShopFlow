@@ -1,15 +1,27 @@
 import { ServiceUnavailableException } from '@nestjs/common';
+import { createBoundary, type BoundaryLogger } from '@shopflow/boundary';
 import { DataSource } from 'typeorm';
 import { HealthController } from './health.controller.js';
 
-function controllerWith(query: () => Promise<unknown>): HealthController {
+function setup(query: () => Promise<unknown>) {
+  const errors: object[] = [];
+  const logger: BoundaryLogger = {
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    error: (obj) => errors.push(obj),
+  };
   const dataSource = { query } as unknown as DataSource;
-  return new HealthController(dataSource);
+  const controller = new HealthController(
+    dataSource,
+    createBoundary({ logger }),
+  );
+  return { controller, errors };
 }
 
 describe('HealthController', () => {
   it('reports the database as up when SELECT 1 succeeds', async () => {
-    const controller = controllerWith(() =>
+    const { controller, errors } = setup(() =>
       Promise.resolve([{ '?column?': 1 }]),
     );
 
@@ -17,15 +29,18 @@ describe('HealthController', () => {
       status: 'ok',
       database: 'up',
     });
+    expect(errors).toHaveLength(0);
   });
 
-  it('answers 503 when the database query fails', async () => {
-    const controller = controllerWith(() =>
+  it('answers 503 and logs the failure once when the query fails', async () => {
+    const { controller, errors } = setup(() =>
       Promise.reject(new Error('connection refused')),
     );
 
     await expect(controller.check()).rejects.toBeInstanceOf(
       ServiceUnavailableException,
     );
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ op: 'postgres.ping', phase: 'error' });
   });
 });
