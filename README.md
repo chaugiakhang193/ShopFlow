@@ -42,8 +42,10 @@ retries, dead letters, overselling under load, and clients that miss updates whi
 
 ## Status
 
-Early development. `order-service` boots with a health check against Postgres. The workers and the
-notification gateway are added one at a time, each in small commits that can be checked out and run on their own.
+Early development. `order-service` boots with a health check against Postgres and a synchronous
+`POST /orders` that stores the order and reserves the stock in one transaction, then charges a simulated
+payment. The workers and the notification gateway are added one at a time, each in small commits that can be
+checked out and run on their own.
 
 ## Quickstart
 
@@ -53,6 +55,8 @@ Requirements: Docker with Compose v2, Node.js 24.11 or later.
 cp .env.example .env
 docker compose up -d --wait
 npm ci
+npm run build
+npm run db:migrate
 npm run start:dev
 ```
 
@@ -62,6 +66,35 @@ In another terminal:
 curl http://127.0.0.1:3010/health
 # {"status":"ok","database":"up"}
 ```
+
+The first `db:migrate` run creates the `orders` and `stock_items` tables and seeds the SKU `MUG-01` with
+10 units. Later runs apply nothing and exit.
+
+### Placing an order
+
+```bash
+curl -i -X POST http://127.0.0.1:3010/orders \
+  -H "Content-Type: application/json" \
+  -H "x-request-id: demo-1" \
+  -d '{"sku":"MUG-01","quantity":2}'
+# 201 {"id":"...","sku":"MUG-01","quantity":2,"status":"CONFIRMED"}
+```
+
+The checkout is synchronous: one request stores the order as `PENDING`, deducts the stock, charges the
+simulated payment, and confirms the order. Each call deducts real stock, and an empty SKU answers
+`409 INSUFFICIENT_STOCK`. To repeat the demo, order smaller quantities instead of resetting the database.
+Every response carries an `x-request-id` header (or echo the one you sent) that ties the answer to its log
+lines.
+
+To watch a failed payment, boot the service with the simulation set to decline:
+
+```bash
+PAYMENT_FAIL=true npm run start:dev
+```
+
+The same request then answers `502 PAYMENT_FAILED` with the order id, the order is stored as
+`PAYMENT_FAILED`, and the deducted stock stays deducted. Both variables are documented in `.env.example`
+(`PAYMENT_FAIL`, `PAYMENT_DELAY_MS`).
 
 The RabbitMQ management UI is at http://127.0.0.1:15674 (user and password from `.env`).
 Stop the stack with `docker compose down`; add `-v` to drop the data volumes.

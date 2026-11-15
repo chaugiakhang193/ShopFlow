@@ -1,13 +1,10 @@
-import {
-  type MiddlewareConsumer,
-  Module,
-  type NestModule,
-} from '@nestjs/common';
+import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { readPostgresOptions } from './database/postgres-options.js';
 import { HealthController } from './health/health.controller.js';
 import { ObservabilityModule } from './observability/observability.module.js';
-import { RequestContextMiddleware } from './observability/request-context.middleware.js';
+import { OrdersModule } from './orders/orders.module.js';
 
 @Module({
   imports: [
@@ -15,22 +12,11 @@ import { RequestContextMiddleware } from './observability/request-context.middle
     ObservabilityModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
-      useFactory: (config: ConfigService) => ({
-        type: 'postgres',
-        host: config.getOrThrow<string>('POSTGRES_HOST'),
-        port: Number(config.getOrThrow<string>('POSTGRES_PORT')),
-        username: config.getOrThrow<string>('POSTGRES_USER'),
-        password: config.getOrThrow<string>('POSTGRES_PASSWORD'),
-        database: config.getOrThrow<string>('POSTGRES_DB'),
-        entities: [],
-        synchronize: false,
-      }),
+      useFactory: (config: ConfigService) =>
+        readPostgresOptions((key) => config.getOrThrow<string>(key)),
     }),
+    OrdersModule,
   ],
   controllers: [HealthController],
 })
-export class AppModule implements NestModule {
-  configure(consumer: MiddlewareConsumer): void {
-    consumer.apply(RequestContextMiddleware).forRoutes('*');
-  }
-}
+export class AppModule {}

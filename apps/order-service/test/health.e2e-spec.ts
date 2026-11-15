@@ -1,8 +1,8 @@
-import { INestApplication } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test, TestingModule } from '@nestjs/testing';
 import request from 'supertest';
-import type { App } from 'supertest/types.js';
 import { AppModule } from './../src/app.module.js';
+import { configureHttp } from './../src/http/configure-http.js';
 import { createPinoLogger } from './../src/observability/pino-logger.js';
 import { PINO_LOGGER } from './../src/observability/tokens.js';
 
@@ -10,7 +10,7 @@ const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 describe('GET /health against the compose Postgres', () => {
-  let app: INestApplication<App>;
+  let app: NestExpressApplication;
   const lines: Record<string, unknown>[] = [];
 
   beforeAll(async () => {
@@ -26,7 +26,10 @@ describe('GET /health against the compose Postgres', () => {
       .useValue(createPinoLogger('debug', sink))
       .compile();
 
-    app = moduleFixture.createNestApplication();
+    app = moduleFixture.createNestApplication<NestExpressApplication>({
+      bodyParser: false,
+    });
+    configureHttp(app);
     await app.init();
   });
 
