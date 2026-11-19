@@ -1,6 +1,7 @@
 // Measures POST /orders latency of the built order-service at two simulated
-// payment delays. Each batch orders from its own BENCH- SKU in the database
-// named by .env, and every BENCH- SKU created here is deleted before exit.
+// payment delays, then counts the stock taken by orders whose payment is
+// declined. Each batch orders from its own BENCH- SKU in the database named by
+// .env, and every BENCH- SKU created here is deleted before exit.
 //
 // Usage: npm run build && npm run measure:orders
 // Output: one JSON line per measured batch.
@@ -20,6 +21,8 @@ const AMOUNT = 60;
 const WARMUP = 8;
 const ROUNDS = 3;
 const DELAYS_MS = [150, 500];
+const DECLINED_AMOUNT = 8;
+const DECLINED_DELAY_MS = 150;
 // Extra stock keeps every request of a batch clear of a 409.
 const STOCK_HEADROOM = 20;
 
@@ -237,6 +240,36 @@ async function confirmedBatch(db, url, amount) {
   };
 }
 
+// A declined payment answers 502 and marks the order PAYMENT_FAILED. The stock
+// deducted when the order was written stays deducted.
+async function declinedBatch(db, url, amount) {
+  const stockBefore = amount + STOCK_HEADROOM;
+  const sku = await createSku(db, stockBefore);
+  const result = await sendOrders(url, sku, amount);
+
+  expectSame('HTTP status counts', result.statusCounts, { 502: amount });
+  expectSame(
+    'connection errors and timeouts',
+    [result.errors, result.timeouts],
+    [0, 0],
+  );
+  expectSame('orders', await readOrders(db, sku), {
+    total: amount,
+    confirmed: 0,
+    failed: amount,
+  });
+  const stockAfter = await readStock(db, sku);
+  expectSame('stock after', stockAfter, stockBefore - amount);
+
+  return {
+    amount,
+    http: result.statusCounts,
+    paymentFailed: amount,
+    stockBefore,
+    stockAfter,
+  };
+}
+
 async function deleteCreatedSkus(db) {
   if (createdSkus.length === 0) return;
   // orders.sku is a foreign key to stock_items. Deleting orders first keeps
@@ -260,6 +293,18 @@ try {
       console.log(JSON.stringify(line));
     }
   }
+
+  const declined = await withApp(
+    { delayMs: DECLINED_DELAY_MS, fail: true },
+    (url) => declinedBatch(db, url, DECLINED_AMOUNT),
+  );
+  const line = {
+    run: 'declined',
+    delayMs: DECLINED_DELAY_MS,
+    connections: CONNECTIONS,
+    ...declined,
+  };
+  console.log(JSON.stringify(line));
 } finally {
   try {
     await deleteCreatedSkus(db);
