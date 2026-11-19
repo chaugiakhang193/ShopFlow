@@ -47,6 +47,10 @@ Early development. `order-service` boots with a health check against Postgres an
 payment. The workers and the notification gateway are added one at a time, each in small commits that can be
 checked out and run on their own.
 
+## Lessons
+
+- [Day 01 — From a health check to checkout](docs/day01/README.md)
+
 ## Quickstart
 
 Requirements: Docker with Compose v2, Node.js 24.11 or later.
