@@ -4,13 +4,17 @@
 // afterwards. M1 is the latency of the 202 answers. M2 is the time from
 // just before the first request until the drain poll first sees every
 // order out of PENDING. lastResponseMs is the time to the last response.
-// The gap between it and M2 is the worker's catch-up. Each batch orders
-// from its own BENCH- SKU in the database named by .env, and every BENCH-
-// SKU created here is deleted before exit.
+// The gap between it and M2 is the worker's catch-up. M3 stops the worker,
+// parks the events in the queue, and drains it again after restart. M4
+// races 30 orders for 20 units and expects the overflow to end
+// OUT_OF_STOCK without overselling. Each batch orders from its own BENCH-
+// SKU in the database named by .env, and every BENCH- SKU created here is
+// deleted before exit.
 //
 // Usage: npm run build && npm run measure:orders
 // Output: one JSON line per measured batch.
 import assert from 'node:assert/strict';
+import amqp from 'amqplib';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -27,6 +31,12 @@ const CONNECTIONS = 4;
 const AMOUNT = 60;
 const WARMUP = 8;
 const ROUNDS = 3;
+const M3_AMOUNT = 10;
+const M4_AMOUNT = 30;
+const M4_STOCK = 20;
+// The queue name and arguments must match what the apps declare, or the
+// assert below fails the channel instead of reporting the depth.
+const QUEUE_NAME = 'inventory-worker.order-created';
 const POLL_MS = 10;
 const DRAIN_TIMEOUT_MS = 30000;
 
@@ -47,6 +57,31 @@ function dbOptions() {
     database: POSTGRES_DB,
     connectionTimeoutMillis: 4000,
   };
+}
+
+function rabbitUrl() {
+  const { RABBITMQ_USER, RABBITMQ_PASSWORD, RABBITMQ_PORT } = process.env;
+  assert(RABBITMQ_USER && RABBITMQ_PASSWORD, 'Missing RabbitMQ env');
+  const port = Number(RABBITMQ_PORT);
+  assert(
+    Number.isInteger(port) && port > 0 && port <= 65535,
+    'Bad RABBITMQ_PORT',
+  );
+  return `amqp://${encodeURIComponent(RABBITMQ_USER)}:${encodeURIComponent(RABBITMQ_PASSWORD)}@${LOOPBACK}:${port}`;
+}
+
+// The broker's own count of parked messages, read through a short-lived
+// connection that never consumes anything. checkQueue is a passive
+// declare. It fails on a missing queue instead of creating one.
+async function queueDepth() {
+  const connection = await amqp.connect(rabbitUrl());
+  try {
+    const channel = await connection.createChannel();
+    const reply = await channel.checkQueue(QUEUE_NAME);
+    return reply.messageCount;
+  } finally {
+    await connection.close();
+  }
 }
 
 // Port 0 lets the OS pick a free loopback port. The probe socket closes
@@ -291,6 +326,84 @@ async function reserveBatch(db, url, amount) {
   };
 }
 
+// The first half of an M3 batch runs with the worker stopped. Every
+// order stays PENDING and its event stays parked in the queue.
+async function stoppedBatch(db, url, amount) {
+  const sku = await createSku(db, amount);
+  const result = await sendOrders(url, sku, amount);
+  expectSame('HTTP status counts', result.statusCounts, { 202: amount });
+  expectSame(
+    'connection errors and timeouts',
+    [result.errors, result.timeouts],
+    [0, 0],
+  );
+  const counts = await readOrders(db, sku);
+  expectSame('orders while the worker is stopped', counts, {
+    total: amount,
+    pending: amount,
+    reserved: 0,
+    out_of_stock: 0,
+  });
+  const depth = await queueDepth();
+  expectSame('queue depth while the worker is stopped', depth, amount);
+  return {
+    amount,
+    http: result.statusCounts,
+    pending: amount,
+    queueDepth: depth,
+    sku,
+  };
+}
+
+// The second half of an M3 batch runs with the worker back. It drains
+// the parked events until the queue is empty again. drainMs includes
+// the worker boot.
+async function resumedBatch(db, sku, amount, workerStartedAt) {
+  const counts = await waitUntilDrained(db, sku, amount);
+  expectSame('orders after the worker drained the queue', counts, {
+    total: amount,
+    pending: 0,
+    reserved: amount,
+    out_of_stock: 0,
+  });
+  const depth = await queueDepth();
+  expectSame('queue depth after the drain', depth, 0);
+  return {
+    amount,
+    reserved: amount,
+    queueDepth: depth,
+    drainMs: Date.now() - workerStartedAt,
+  };
+}
+
+// An M4 batch sends more orders than units. The worker must refuse the
+// overflow as OUT_OF_STOCK without overselling.
+async function contestedBatch(db, url, amount, stock) {
+  const sku = await createSku(db, stock);
+  const result = await sendOrders(url, sku, amount);
+  expectSame('HTTP status counts', result.statusCounts, { 202: amount });
+  expectSame(
+    'connection errors and timeouts',
+    [result.errors, result.timeouts],
+    [0, 0],
+  );
+  const counts = await waitUntilDrained(db, sku, amount);
+  expectSame('orders', counts, {
+    total: amount,
+    pending: 0,
+    reserved: stock,
+    out_of_stock: amount - stock,
+  });
+  expectSame('stock after', await readStock(db, sku), 0);
+  return {
+    amount,
+    http: result.statusCounts,
+    reserved: stock,
+    outOfStock: amount - stock,
+    stockAfter: 0,
+  };
+}
+
 async function deleteCreatedSkus(db) {
   if (createdSkus.length === 0) return;
   // orders.sku is a foreign key to stock_items. Deleting orders first keeps
@@ -313,6 +426,31 @@ try {
       JSON.stringify({ round, connections: CONNECTIONS, ...summary }),
     );
   }
+
+  // M3: park events with the worker stopped, then drain them on restart.
+  await stopApp(worker);
+  worker = undefined;
+  const stopped = await stoppedBatch(db, orderService.ordersUrl, M3_AMOUNT);
+  console.log(
+    JSON.stringify({ run: 'm3-stopped', connections: CONNECTIONS, ...stopped }),
+  );
+  const resumedAt = Date.now();
+  worker = await startWorker();
+  const resumed = await resumedBatch(db, stopped.sku, M3_AMOUNT, resumedAt);
+  console.log(
+    JSON.stringify({ run: 'm3-resumed', connections: CONNECTIONS, ...resumed }),
+  );
+
+  // M4: more orders than units on the SKU.
+  const contested = await contestedBatch(
+    db,
+    orderService.ordersUrl,
+    M4_AMOUNT,
+    M4_STOCK,
+  );
+  console.log(
+    JSON.stringify({ run: 'm4', connections: CONNECTIONS, ...contested }),
+  );
 } finally {
   if (worker !== undefined) await stopApp(worker);
   if (orderService !== undefined) await stopApp(orderService.child);
