@@ -28,6 +28,9 @@
       ],
       "@shopflow/common": [
         "./libs/common/src/index.ts"
+      ],
+      "@shopflow/contracts": [
+        "./libs/contracts/src/index.ts"
       ]
     }
   },
@@ -44,6 +47,9 @@
     },
     {
       "path": "./libs/common/tsconfig.spec.json"
+    },
+    {
+      "path": "./libs/contracts/tsconfig.spec.json"
     }
   ]
 }
