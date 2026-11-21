@@ -52,6 +52,12 @@
       "path": "./apps/inventory-worker/tsconfig.spec.json"
     },
     {
+      "path": "./apps/payment-worker/tsconfig.app.json"
+    },
+    {
+      "path": "./apps/payment-worker/tsconfig.spec.json"
+    },
+    {
       "path": "./libs/boundary/tsconfig.spec.json"
     },
     {

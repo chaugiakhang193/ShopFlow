@@ -27,6 +27,15 @@
       "compilerOptions": {
         "tsConfigPath": "apps/inventory-worker/tsconfig.app.json"
       }
+    },
+    "payment-worker": {
+      "type": "application",
+      "root": "apps/payment-worker",
+      "entryFile": "main",
+      "sourceRoot": "apps/payment-worker/src",
+      "compilerOptions": {
+        "tsConfigPath": "apps/payment-worker/tsconfig.app.json"
+      }
     }
   }
 }

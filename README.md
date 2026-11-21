@@ -45,8 +45,9 @@ retries, dead letters, overselling under load, and clients that miss updates whi
 Early development. `order-service` boots with a health check against Postgres and an event-driven
 `POST /orders` that stores the order as `PENDING` and publishes an `OrderCreated` event to RabbitMQ before
 answering `202 Accepted`. `inventory-worker` consumes the event, reserves the stock, and moves the order to
-`RESERVED` or `OUT_OF_STOCK`. Payment and the notification gateway come next, each in small commits that can
-be checked out and run on their own.
+`RESERVED` or `OUT_OF_STOCK`. `payment-worker` consumes the resulting `inventory.reserved` events, charges a
+simulated payment, and moves the order to `CONFIRMED` or `PAYMENT_FAILED` (declines return the stock). The
+notification gateway comes next, in small commits that can be checked out and run on their own.
 
 ## Lessons
 
@@ -76,6 +77,12 @@ npm run start:worker
 In a third terminal:
 
 ```bash
+npm run start:payment
+```
+
+In a fourth terminal:
+
+```bash
 curl http://127.0.0.1:3010/health
 # {"status":"ok","database":"up"}
 ```
@@ -97,7 +104,7 @@ The request answers as soon as the order is stored and the `OrderCreated` event 
 It does not wait for the stock to move. The `Location` header points at the new order, and every response
 carries an `x-request-id` header (or echoes the one you sent) that ties the answer to its log lines.
 
-The worker reserves the stock in the background. Read the result back through the `Location` URL:
+The workers process the order in the background. Read the result back through the `Location` URL:
 
 ```bash
 ORDER_ID=paste-the-id-here
@@ -105,10 +112,14 @@ curl http://127.0.0.1:3010/orders/$ORDER_ID
 # {"id":"...","sku":"MUG-01","quantity":2,"status":"RESERVED"}
 ```
 
+A read that lands before the workers have finished still shows `PENDING`. With both workers running,
+the same order reads back as `CONFIRMED` a moment later. Setting `PAYMENT_FAIL=true` in `.env` makes
+the simulated payment decline every charge: the order ends `PAYMENT_FAILED` and the stock returns.
+
 Ordering more than the remaining stock does not fail the request. The order is accepted, and the worker
 marks it `OUT_OF_STOCK` while the stock stays untouched. An unknown SKU answers `404 SKU_NOT_FOUND`.
-Stopping the worker leaves orders `PENDING` with their events parked in the queue. Starting it again
-delivers the parked events in order. Concurrent handling can finish the orders out of order.
+Stopping the inventory worker leaves orders `PENDING` with their events parked in the queue. Starting it
+again delivers the parked events in order. Concurrent handling can finish the orders out of order.
 
 The RabbitMQ management UI is at http://127.0.0.1:15674 (user and password from `.env`).
 Stop the stack with `docker compose down`; add `-v` to drop the data volumes.

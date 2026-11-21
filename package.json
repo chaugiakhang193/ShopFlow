@@ -18,6 +18,8 @@
     "start:prod": "node dist/apps/order-service/apps/order-service/src/main.js",
     "start:worker": "nest start inventory-worker",
     "start:worker:prod": "node dist/apps/inventory-worker/apps/inventory-worker/src/main.js",
+    "start:payment": "nest start payment-worker",
+    "start:payment:prod": "node dist/apps/payment-worker/apps/payment-worker/src/main.js",
     "db:migrate": "node --env-file=.env ./node_modules/typeorm/cli.js migration:run -d dist/apps/order-service/apps/order-service/src/database/data-source.js",
     "measure:orders": "node --env-file=.env scripts/measure-orders.mjs",
     "lint": "oxlint --type-aware apps/ libs/",
