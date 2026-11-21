@@ -54,6 +54,7 @@ notification gateway comes next, in small commits that can be checked out and ru
 - [Day 01 — From a health check to checkout](docs/day01/README.md)
 - [Day 02 — Measuring the synchronous checkout](docs/day02/README.md)
 - [Day 03 — Moving stock reservation out of the request](docs/day03/README.md)
+- [Day 04 — Acknowledging after the work, prefetch, and a payment worker](docs/day04/README.md)
 
 ## Quickstart
 
