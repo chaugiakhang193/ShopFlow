@@ -1,6 +1,7 @@
 import { readPostgresOptions } from '@shopflow/common';
 import { DataSource } from 'typeorm';
 import { CreateOrders1794700000000 } from './migrations/1794700000000-create-orders.js';
+import { WidenOrderStatus1795300000000 } from './migrations/1795300000000-widen-order-status.js';
 
 /**
  * The migration CLI loads this file by path after the build. The options
@@ -16,5 +17,5 @@ export const dataSource = new DataSource({
     return value;
   }),
   entities: [],
-  migrations: [CreateOrders1794700000000],
+  migrations: [CreateOrders1794700000000, WidenOrderStatus1795300000000],
 });

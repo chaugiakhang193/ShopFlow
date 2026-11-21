@@ -18,6 +18,15 @@
       "compilerOptions": {
         "tsConfigPath": "apps/order-service/tsconfig.app.json"
       }
+    },
+    "inventory-worker": {
+      "type": "application",
+      "root": "apps/inventory-worker",
+      "entryFile": "main",
+      "sourceRoot": "apps/inventory-worker/src",
+      "compilerOptions": {
+        "tsConfigPath": "apps/inventory-worker/tsconfig.app.json"
+      }
     }
   }
 }
