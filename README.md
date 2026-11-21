@@ -42,10 +42,11 @@ retries, dead letters, overselling under load, and clients that miss updates whi
 
 ## Status
 
-Early development. `order-service` boots with a health check against Postgres and a synchronous
-`POST /orders` that stores the order and reserves the stock in one transaction, then charges a simulated
-payment. The workers and the notification gateway are added one at a time, each in small commits that can be
-checked out and run on their own.
+Early development. `order-service` boots with a health check against Postgres and an event-driven
+`POST /orders` that stores the order as `PENDING` and publishes an `OrderCreated` event to RabbitMQ before
+answering `202 Accepted`. `inventory-worker` consumes the event, reserves the stock, and moves the order to
+`RESERVED` or `OUT_OF_STOCK`. Payment and the notification gateway come next, each in small commits that can
+be checked out and run on their own.
 
 ## Lessons
 
@@ -68,6 +69,12 @@ npm run start:dev
 In another terminal:
 
 ```bash
+npm run start:worker
+```
+
+In a third terminal:
+
+```bash
 curl http://127.0.0.1:3010/health
 # {"status":"ok","database":"up"}
 ```
@@ -82,24 +89,25 @@ curl -i -X POST http://127.0.0.1:3010/orders \
   -H "Content-Type: application/json" \
   -H "x-request-id: demo-1" \
   -d '{"sku":"MUG-01","quantity":2}'
-# 201 {"id":"...","sku":"MUG-01","quantity":2,"status":"CONFIRMED"}
+# 202 {"id":"...","sku":"MUG-01","quantity":2,"status":"PENDING"}
 ```
 
-The checkout is synchronous: one request stores the order as `PENDING`, deducts the stock, charges the
-simulated payment, and confirms the order. Each call deducts real stock, and an empty SKU answers
-`409 INSUFFICIENT_STOCK`. To repeat the demo, order smaller quantities instead of resetting the database.
-Every response carries an `x-request-id` header (or echo the one you sent) that ties the answer to its log
-lines.
+The request answers as soon as the order is stored and the `OrderCreated` event is confirmed by RabbitMQ.
+It does not wait for the stock to move. The `Location` header points at the new order, and every response
+carries an `x-request-id` header (or echoes the one you sent) that ties the answer to its log lines.
 
-To watch a failed payment, boot the service with the simulation set to decline:
+The worker reserves the stock in the background. Read the result back through the `Location` URL:
 
 ```bash
-PAYMENT_FAIL=true npm run start:dev
+ORDER_ID=paste-the-id-here
+curl http://127.0.0.1:3010/orders/$ORDER_ID
+# {"id":"...","sku":"MUG-01","quantity":2,"status":"RESERVED"}
 ```
 
-The same request then answers `502 PAYMENT_FAILED` with the order id, the order is stored as
-`PAYMENT_FAILED`, and the deducted stock stays deducted. Both variables are documented in `.env.example`
-(`PAYMENT_FAIL`, `PAYMENT_DELAY_MS`).
+Ordering more than the remaining stock does not fail the request. The order is accepted, and the worker
+marks it `OUT_OF_STOCK` while the stock stays untouched. An unknown SKU answers `404 SKU_NOT_FOUND`.
+Stopping the worker leaves orders `PENDING` with their events parked in the queue. Starting it again
+delivers the parked events in order. Concurrent handling can finish the orders out of order.
 
 The RabbitMQ management UI is at http://127.0.0.1:15674 (user and password from `.env`).
 Stop the stack with `docker compose down`; add `-v` to drop the data volumes.

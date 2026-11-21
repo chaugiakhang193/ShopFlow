@@ -1,42 +1,40 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Boundary } from '@shopflow/boundary';
+import { OrderCreated } from '@shopflow/contracts';
 import { BOUNDARY } from '../observability/tokens.js';
 import type { CreateOrderDto } from './create-order.dto.js';
-import type { FinalOrderStatus } from './orders.repository.js';
+import { OrderEventPublisher } from './order-event-publisher.js';
+import type { OrderRow } from './orders.repository.js';
 import { OrdersRepository } from './orders.repository.js';
-import { SimulatedNotification } from './simulated-notification.js';
-import { SimulatedPaymentError } from './simulated-payment.js';
-import { SimulatedPayment } from './simulated-payment.js';
 
-export interface ConfirmedOrder {
+/** The body returned while the order waits for the worker. */
+export interface AcceptedOrder {
   id: string;
   sku: string;
   quantity: number;
-  status: 'CONFIRMED';
+  status: 'PENDING';
 }
 
 /**
- * The outcome of one checkout. The controller turns each kind into its HTTP
- * answer; unexpected failures throw and never appear here.
+ * The outcome of one create call. The controller turns each kind into its
+ * HTTP answer. Unexpected failures throw and never appear here.
  */
 export type CreateOrderOutcome =
-  | { kind: 'created'; order: ConfirmedOrder }
+  | { kind: 'accepted'; order: AcceptedOrder }
   | { kind: 'sku-not-found' }
-  | { kind: 'insufficient-stock' }
-  | { kind: 'payment-failed'; orderId: string };
+  | { kind: 'publish-failed'; orderId: string };
 
 @Injectable()
 export class OrdersService {
   constructor(
     private readonly repository: OrdersRepository,
-    private readonly payment: SimulatedPayment,
-    private readonly notification: SimulatedNotification,
+    private readonly publisher: OrderEventPublisher,
     @Inject(BOUNDARY) private readonly boundary: Boundary,
   ) {}
 
   /**
-   * create wraps the whole checkout in one boundary call. A failure from any
+   * create wraps the whole call in one boundary op. A failure from any
    * nested step crosses this call last, and the boundary logs it once for
    * the request.
    */
@@ -44,60 +42,53 @@ export class OrdersService {
     return this.boundary.call(
       'orders.create',
       { sku: dto.sku, quantity: dto.quantity },
-      () => this.checkout(dto),
+      () => this.accept(dto),
     );
   }
 
-  private async checkout(dto: CreateOrderDto): Promise<CreateOrderOutcome> {
-    const orderId = randomUUID();
-    const reserve = await this.boundary.call(
-      'orders.reserve',
-      { orderId, sku: dto.sku, quantity: dto.quantity },
-      () => this.repository.reserve(orderId, dto.sku, dto.quantity),
+  async find(orderId: string): Promise<OrderRow | undefined> {
+    return this.boundary.call('orders.find', { orderId }, () =>
+      this.repository.find(orderId),
     );
-    if (reserve.kind === 'sku-not-found') {
+  }
+
+  private async accept(dto: CreateOrderDto): Promise<CreateOrderOutcome> {
+    const orderId = randomUUID();
+    const recorded = await this.boundary.call(
+      'orders.record',
+      { orderId, sku: dto.sku, quantity: dto.quantity },
+      () => this.repository.recordPending(orderId, dto.sku, dto.quantity),
+    );
+    if (recorded.kind === 'sku-not-found') {
       return { kind: 'sku-not-found' };
     }
-    if (reserve.kind === 'insufficient-stock') {
-      return { kind: 'insufficient-stock' };
-    }
 
-    // Only a payment decline moves the order to PAYMENT_FAILED. Any other
-    // charge failure is unexpected: the order stays PENDING and the reserved
-    // stock stays deducted, both visible when tracing by request id.
+    const envelope = OrderCreated.envelope({
+      orderId,
+      sku: dto.sku,
+      quantity: dto.quantity,
+    });
     try {
-      await this.boundary.call('payment.charge', { orderId }, () =>
-        this.payment.charge(orderId),
+      // The event id in the params is what ties this request's log lines to
+      // the worker's reserve lines by hand.
+      await this.boundary.call(
+        'orders.publish',
+        { orderId, eventId: envelope.id },
+        () => this.publisher.publish(envelope),
       );
-    } catch (error) {
-      if (error instanceof SimulatedPaymentError) {
-        await this.setStatus(orderId, 'PAYMENT_FAILED');
-        return { kind: 'payment-failed', orderId };
-      }
-      throw error;
+    } catch {
+      // boundary.call has already logged the publish failure with its stack.
+      // The row stays PENDING and stays readable through GET /orders/:id.
+      return { kind: 'publish-failed', orderId };
     }
-
-    await this.setStatus(orderId, 'CONFIRMED');
-    await this.boundary.call('notification.send', { orderId }, () =>
-      this.notification.send(orderId),
-    );
     return {
-      kind: 'created',
+      kind: 'accepted',
       order: {
         id: orderId,
         sku: dto.sku,
         quantity: dto.quantity,
-        status: 'CONFIRMED',
+        status: 'PENDING',
       },
     };
-  }
-
-  private async setStatus(
-    orderId: string,
-    status: FinalOrderStatus,
-  ): Promise<void> {
-    await this.boundary.call('orders.setStatus', { orderId, status }, () =>
-      this.repository.setStatus(orderId, status),
-    );
   }
 }

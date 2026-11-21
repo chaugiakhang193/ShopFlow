@@ -1,7 +1,12 @@
-// Measures POST /orders latency of the built order-service at two simulated
-// payment delays, then counts the stock taken by orders whose payment is
-// declined. Each batch orders from its own BENCH- SKU in the database named by
-// .env, and every BENCH- SKU created here is deleted before exit.
+// Measures the event-driven checkout. POST /orders answers 202 as soon as
+// the order row is stored and the OrderCreated event is confirmed by
+// RabbitMQ. The inventory-worker moves each order out of PENDING
+// afterwards. M1 is the latency of the 202 answers. M2 is the time from
+// just before the first request until the drain poll first sees every
+// order out of PENDING. lastResponseMs is the time to the last response.
+// The gap between it and M2 is the worker's catch-up. Each batch orders
+// from its own BENCH- SKU in the database named by .env, and every BENCH-
+// SKU created here is deleted before exit.
 //
 // Usage: npm run build && npm run measure:orders
 // Output: one JSON line per measured batch.
@@ -14,17 +19,16 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import autocannon from 'autocannon';
 import pg from 'pg';
 
-const MAIN = 'dist/apps/order-service/apps/order-service/src/main.js';
+const ORDER_MAIN = 'dist/apps/order-service/apps/order-service/src/main.js';
+const WORKER_MAIN =
+  'dist/apps/inventory-worker/apps/inventory-worker/src/main.js';
 const LOOPBACK = '127.0.0.1';
 const CONNECTIONS = 4;
 const AMOUNT = 60;
 const WARMUP = 8;
 const ROUNDS = 3;
-const DELAYS_MS = [150, 500];
-const DECLINED_AMOUNT = 8;
-const DECLINED_DELAY_MS = 150;
-// Extra stock keeps every request of a batch clear of a 409.
-const STOCK_HEADROOM = 20;
+const POLL_MS = 10;
+const DRAIN_TIMEOUT_MS = 30000;
 
 const createdSkus = [];
 
@@ -45,8 +49,8 @@ function dbOptions() {
   };
 }
 
-// Port 0 lets the OS pick a free loopback port. The probe socket closes before
-// the app binds the same port.
+// Port 0 lets the OS pick a free loopback port. The probe socket closes
+// before the app binds the same port.
 async function freePort() {
   const probe = createServer();
   probe.listen(0, LOOPBACK);
@@ -59,11 +63,11 @@ async function freePort() {
 }
 
 async function waitForLine(child, getOutput, line) {
-  const deadline = Date.now() + 8000;
+  const deadline = Date.now() + 15000;
   while (!getOutput().includes(line)) {
     if (child.spawnError) throw child.spawnError;
     if (child.exitCode !== null || Date.now() >= deadline) {
-      throw new Error('order-service failed to start:\n' + getOutput());
+      throw new Error('app failed to start:\n' + getOutput());
     }
     await sleep(50);
   }
@@ -81,45 +85,51 @@ async function stopApp(child) {
   }
 }
 
-// Boots one order-service process with the given payment settings, runs task
-// against its /orders URL, then stops the process.
-async function withApp(payment, task) {
-  const port = await freePort();
-  const origin = `http://${LOOPBACK}:${port}`;
-  const child = spawn(process.execPath, [MAIN], {
-    env: {
-      ...process.env,
-      ORDER_SERVICE_PORT: String(port),
-      PAYMENT_DELAY_MS: String(payment.delayMs),
-      PAYMENT_FAIL: String(payment.fail),
-      LOG_LEVEL: 'info',
-    },
+// Boots one app process and captures its last 4 KB of output, enough to
+// explain a failed boot. Reading both pipes also keeps the child from
+// blocking on a full pipe buffer.
+function startApp(mainPath, env) {
+  const child = spawn(process.execPath, [mainPath], {
+    env: { ...process.env, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });
-  // The last 4 KB of app output is enough to explain a failed boot. Reading
-  // both pipes also keeps the child from blocking on a full pipe buffer.
-  let output = '';
+  child.output = '';
   for (const stream of [child.stdout, child.stderr]) {
     stream.setEncoding('utf8');
     stream.on('data', (chunk) => {
-      output = (output + chunk).slice(-4096);
+      child.output = (child.output + chunk).slice(-4096);
     });
   }
   child.once('error', (error) => {
     child.spawnError = error;
   });
+  return child;
+}
 
-  try {
-    await waitForLine(
-      child,
-      () => output,
-      `order-service listening on ${origin}`,
-    );
-    return await task(`${origin}/orders`);
-  } finally {
-    await stopApp(child);
-  }
+async function startOrderService() {
+  const port = await freePort();
+  const origin = `http://${LOOPBACK}:${port}`;
+  const child = startApp(ORDER_MAIN, {
+    ORDER_SERVICE_PORT: String(port),
+    LOG_LEVEL: 'info',
+  });
+  await waitForLine(
+    child,
+    () => child.output,
+    `order-service listening on ${origin}`,
+  );
+  return { child, ordersUrl: `${origin}/orders` };
+}
+
+async function startWorker() {
+  const child = startApp(WORKER_MAIN, { LOG_LEVEL: 'info' });
+  await waitForLine(
+    child,
+    () => child.output,
+    'inventory-worker consuming order.created events',
+  );
+  return child;
 }
 
 async function createSku(db, available) {
@@ -129,17 +139,19 @@ async function createSku(db, available) {
     sku,
     available,
   ]);
-  // createdSkus holds only SKUs this run inserted. Cleanup deletes every order
-  // and stock row for them.
+  // createdSkus holds only SKUs this run inserted. Cleanup deletes every
+  // order and stock row for them.
   createdSkus.push(sku);
   return sku;
 }
 
 // Sends amount orders for sku and records the status code of each response.
-// Latency samples come only from 201 responses.
-function sendOrders(url, sku, amount) {
+// Latency samples come only from 202 responses. startedAt anchors
+// lastResponseMs, the time from the batch start to the last response.
+function sendOrders(url, sku, amount, startedAt = Date.now()) {
   const statusCounts = {};
   const latencyMs = [];
+  let lastResponseAt = startedAt;
   return new Promise((resolve, reject) => {
     const run = autocannon(
       {
@@ -158,6 +170,7 @@ function sendOrders(url, sku, amount) {
           resolve({
             statusCounts,
             latencyMs,
+            lastResponseMs: lastResponseAt - startedAt,
             errors: result.errors,
             timeouts: result.timeouts,
           });
@@ -165,7 +178,8 @@ function sendOrders(url, sku, amount) {
     );
     run.on('response', (_client, statusCode, _bytes, responseTimeMs) => {
       statusCounts[statusCode] = (statusCounts[statusCode] ?? 0) + 1;
-      if (statusCode === 201) latencyMs.push(responseTimeMs);
+      if (statusCode === 202) latencyMs.push(responseTimeMs);
+      lastResponseAt = Date.now();
     });
   });
 }
@@ -173,8 +187,9 @@ function sendOrders(url, sku, amount) {
 async function readOrders(db, sku) {
   const { rows } = await db.query(
     `SELECT count(*)::int AS total,
-            count(*) FILTER (WHERE status = 'CONFIRMED')::int AS confirmed,
-            count(*) FILTER (WHERE status = 'PAYMENT_FAILED')::int AS failed
+            count(*) FILTER (WHERE status = 'PENDING')::int AS pending,
+            count(*) FILTER (WHERE status = 'RESERVED')::int AS reserved,
+            count(*) FILTER (WHERE status = 'OUT_OF_STOCK')::int AS out_of_stock
        FROM orders WHERE sku = $1`,
     [sku],
   );
@@ -204,26 +219,62 @@ function percentile(sorted, p) {
   return sorted[Math.ceil(sorted.length * p) - 1];
 }
 
-// A batch is reported only when every request returned 201, every order is
-// CONFIRMED and the stock dropped by exactly amount.
-async function confirmedBatch(db, url, amount) {
-  const stockBefore = amount + STOCK_HEADROOM;
-  const sku = await createSku(db, stockBefore);
-  const result = await sendOrders(url, sku, amount);
+// Polls the order counts of one batch every POLL_MS until at least
+// expectedTotal orders exist and none is PENDING anymore, or throws when
+// the drain exceeds DRAIN_TIMEOUT_MS. The total guard keeps an early poll
+// from mistaking a not-yet-inserted batch for a finished one.
+async function waitUntilDrained(db, sku, expectedTotal) {
+  const deadline = Date.now() + DRAIN_TIMEOUT_MS;
+  for (;;) {
+    const counts = await readOrders(db, sku);
+    if (counts.total >= expectedTotal && counts.pending === 0) {
+      return counts;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(
+        `orders for ${sku} still PENDING after ${DRAIN_TIMEOUT_MS} ms: ${JSON.stringify(counts)}`,
+      );
+    }
+    await sleep(POLL_MS);
+  }
+}
 
-  expectSame('HTTP status counts', result.statusCounts, { 201: amount });
+// An M1+M2 batch runs a warm-up first, then the measured batch. M1 is
+// the nearest-rank p50 and p95 over the 202 responses. M2 is the wall
+// time from just before the first request until the drain poll first
+// sees every order out of PENDING. lastResponseMs marks the last 202.
+// The worker can reserve the last order before its 202 reaches the
+// client, and M2 may come out below lastResponseMs.
+async function reserveBatch(db, url, amount) {
+  const warmupSku = await createSku(db, WARMUP);
+  await sendOrders(url, warmupSku, WARMUP);
+  await waitUntilDrained(db, warmupSku, WARMUP);
+
+  const sku = await createSku(db, amount);
+  const startedAt = Date.now();
+  // The autocannon end callback fires on the library's sampling tick, up to
+  // one second after the last response. reserveMs is stamped when the drain
+  // poll resolves, before the batch waits on that callback.
+  const drained = waitUntilDrained(db, sku, amount).then((counts) => ({
+    counts,
+    reserveMs: Date.now() - startedAt,
+  }));
+  const result = await sendOrders(url, sku, amount, startedAt);
+  const { counts, reserveMs } = await drained;
+
+  expectSame('HTTP status counts', result.statusCounts, { 202: amount });
   expectSame(
     'connection errors and timeouts',
     [result.errors, result.timeouts],
     [0, 0],
   );
-  expectSame('orders', await readOrders(db, sku), {
+  expectSame('orders', counts, {
     total: amount,
-    confirmed: amount,
-    failed: 0,
+    pending: 0,
+    reserved: amount,
+    out_of_stock: 0,
   });
-  const stockAfter = await readStock(db, sku);
-  expectSame('stock after', stockAfter, stockBefore - amount);
+  expectSame('stock after', await readStock(db, sku), 0);
 
   const sorted = result.latencyMs.toSorted((a, b) => a - b);
   const p50Ms = percentile(sorted, 0.5);
@@ -232,41 +283,11 @@ async function confirmedBatch(db, url, amount) {
   return {
     amount,
     http: result.statusCounts,
-    confirmed: amount,
-    stockBefore,
-    stockAfter,
+    reserved: amount,
     p50Ms,
     p95Ms,
-  };
-}
-
-// A declined payment answers 502 and marks the order PAYMENT_FAILED. The stock
-// deducted when the order was written stays deducted.
-async function declinedBatch(db, url, amount) {
-  const stockBefore = amount + STOCK_HEADROOM;
-  const sku = await createSku(db, stockBefore);
-  const result = await sendOrders(url, sku, amount);
-
-  expectSame('HTTP status counts', result.statusCounts, { 502: amount });
-  expectSame(
-    'connection errors and timeouts',
-    [result.errors, result.timeouts],
-    [0, 0],
-  );
-  expectSame('orders', await readOrders(db, sku), {
-    total: amount,
-    confirmed: 0,
-    failed: amount,
-  });
-  const stockAfter = await readStock(db, sku);
-  expectSame('stock after', stockAfter, stockBefore - amount);
-
-  return {
-    amount,
-    http: result.statusCounts,
-    paymentFailed: amount,
-    stockBefore,
-    stockAfter,
+    lastResponseMs: result.lastResponseMs,
+    reserveMs,
   };
 }
 
@@ -280,32 +301,21 @@ async function deleteCreatedSkus(db) {
 
 const db = new pg.Client(dbOptions());
 await db.connect();
+let orderService;
+let worker;
 try {
-  for (let round = 1; round <= ROUNDS; round++) {
-    // Alternating the order of delays keeps warm-up effects from favouring one.
-    const delays = round % 2 === 1 ? DELAYS_MS : DELAYS_MS.toReversed();
-    for (const delayMs of delays) {
-      const summary = await withApp({ delayMs, fail: false }, async (url) => {
-        await confirmedBatch(db, url, WARMUP);
-        return confirmedBatch(db, url, AMOUNT);
-      });
-      const line = { round, delayMs, connections: CONNECTIONS, ...summary };
-      console.log(JSON.stringify(line));
-    }
-  }
+  orderService = await startOrderService();
+  worker = await startWorker();
 
-  const declined = await withApp(
-    { delayMs: DECLINED_DELAY_MS, fail: true },
-    (url) => declinedBatch(db, url, DECLINED_AMOUNT),
-  );
-  const line = {
-    run: 'declined',
-    delayMs: DECLINED_DELAY_MS,
-    connections: CONNECTIONS,
-    ...declined,
-  };
-  console.log(JSON.stringify(line));
+  for (let round = 1; round <= ROUNDS; round++) {
+    const summary = await reserveBatch(db, orderService.ordersUrl, AMOUNT);
+    console.log(
+      JSON.stringify({ round, connections: CONNECTIONS, ...summary }),
+    );
+  }
 } finally {
+  if (worker !== undefined) await stopApp(worker);
+  if (orderService !== undefined) await stopApp(orderService.child);
   try {
     await deleteCreatedSkus(db);
   } finally {

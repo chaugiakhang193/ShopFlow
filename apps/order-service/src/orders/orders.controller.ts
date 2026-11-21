@@ -1,26 +1,41 @@
 import {
-  BadGatewayException,
+  BadRequestException,
   Body,
-  ConflictException,
   Controller,
+  Get,
+  HttpCode,
   HttpStatus,
   InternalServerErrorException,
   NotFoundException,
+  Param,
   Post,
+  Res,
+  ServiceUnavailableException,
   UseInterceptors,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { CreateOrderDto } from './create-order.dto.js';
 import { ExactOrderBodyInterceptor } from './exact-order-body.interceptor.js';
-import type { ConfirmedOrder, CreateOrderOutcome } from './orders.service.js';
+import type { AcceptedOrder, CreateOrderOutcome } from './orders.service.js';
 import { OrdersService } from './orders.service.js';
+import type { OrderRow } from './orders.repository.js';
+
+// RFC 9562 reads UUID hex digits in either case, and Postgres accepts
+// both on input.
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 @Controller('orders')
 export class OrdersController {
   constructor(private readonly ordersService: OrdersService) {}
 
   @Post()
+  @HttpCode(HttpStatus.ACCEPTED)
   @UseInterceptors(ExactOrderBodyInterceptor)
-  async create(@Body() dto: CreateOrderDto): Promise<ConfirmedOrder> {
+  async create(
+    @Body() dto: CreateOrderDto,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<AcceptedOrder> {
     let outcome: CreateOrderOutcome;
     try {
       outcome = await this.ordersService.create(dto);
@@ -37,21 +52,36 @@ export class OrdersController {
           code: 'SKU_NOT_FOUND',
           message: `sku ${dto.sku} does not exist`,
         });
-      case 'insufficient-stock':
-        throw new ConflictException({
-          statusCode: HttpStatus.CONFLICT,
-          code: 'INSUFFICIENT_STOCK',
-          message: `not enough stock left for sku ${dto.sku}`,
-        });
-      case 'payment-failed':
-        throw new BadGatewayException({
-          statusCode: HttpStatus.BAD_GATEWAY,
-          code: 'PAYMENT_FAILED',
-          message: `payment for order ${outcome.orderId} failed`,
+      case 'publish-failed':
+        throw new ServiceUnavailableException({
+          statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+          code: 'ORDER_EVENT_NOT_PUBLISHED',
+          message: `the order.created event for order ${outcome.orderId} was not published`,
           orderId: outcome.orderId,
         });
-      case 'created':
+      case 'accepted':
+        res.setHeader('Location', `/orders/${outcome.order.id}`);
         return outcome.order;
     }
+  }
+
+  @Get(':id')
+  async show(@Param('id') id: string): Promise<OrderRow> {
+    if (!UUID_PATTERN.test(id)) {
+      throw new BadRequestException({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: 'INVALID_ORDER_ID',
+        message: 'order id must be a UUID',
+      });
+    }
+    const order = await this.ordersService.find(id);
+    if (order === undefined) {
+      throw new NotFoundException({
+        statusCode: HttpStatus.NOT_FOUND,
+        code: 'ORDER_NOT_FOUND',
+        message: `order ${id} does not exist`,
+      });
+    }
+    return order;
   }
 }
