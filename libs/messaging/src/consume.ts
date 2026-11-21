@@ -7,12 +7,21 @@ import {
 import type { z } from 'zod';
 import type { MessagingLogger } from './rabbit.js';
 
+export interface ConsumeOptions {
+  /** Deliveries the broker may hand this consumer before one is acked. */
+  prefetch?: number;
+}
+
 /**
- * consumeEvent registers a noAck consumer on one queue and hands every
- * message it validates to the handler. A payload that fails the contract
- * is logged once with the event name and message id and dropped. Under
- * noAck the broker already considers the delivery done, and there is
- * nothing to reject or requeue.
+ * consumeEvent registers a consumer that acknowledges a delivery after
+ * its handler resolves, under an optional prefetch ceiling. A payload
+ * that fails the contract is logged once with the event name and message
+ * id and rejected without requeue. A delivery whose handler throws is
+ * rejected the same way. Its warn line carries only the event and the
+ * message id, because boundary.call already logged the failure with its
+ * stack in the message's log context. An ack or nack on a channel that
+ * closed while the handler ran is skipped with a warning. The broker has
+ * already returned the unacked delivery to the queue.
  */
 export async function consumeEvent<
   TEvent extends string,
@@ -25,7 +34,11 @@ export async function consumeEvent<
     envelope: EventEnvelope<TEvent, z.output<TSchema>>,
   ) => void | Promise<void>,
   logger: MessagingLogger,
+  options: ConsumeOptions = {},
 ): Promise<string> {
+  if (options.prefetch !== undefined) {
+    await channel.prefetch(options.prefetch);
+  }
   const reply = await channel.consume(
     queue,
     (message) => {
@@ -33,14 +46,17 @@ export async function consumeEvent<
         // A null delivery means the consumer was cancelled (queue deleted).
         return;
       }
-      void run(message, contract, handler, logger);
+      void run(channel, message, contract, handler, logger);
     },
-    { noAck: true },
+    // amqplib consumes in ack mode unless noAck says otherwise. Stating it
+    // keeps the ack contract of this function visible at the call site.
+    { noAck: false },
   );
   return reply.consumerTag;
 }
 
 async function run<TEvent extends string, TSchema extends z.ZodType>(
+  channel: Channel,
   message: ConsumeMessage,
   contract: EventContract<TEvent, TSchema>,
   handler: (
@@ -65,13 +81,52 @@ async function run<TEvent extends string, TSchema extends z.ZodType>(
       },
       'invalid event envelope dropped',
     );
+    rejectDelivery(channel, message, logger);
     return;
   }
   try {
     await handler(envelope);
   } catch {
-    // A failure inside the handler crossed boundary.call's error line in the
-    // message's own log context. The delivery is gone under noAck, and the
-    // consumer stays alive for the next message.
+    logger.warn(
+      { event: envelope.event, messageId: message.properties.messageId },
+      'delivery rejected',
+    );
+    rejectDelivery(channel, message, logger);
+    return;
+  }
+  confirmDelivery(channel, message, logger);
+}
+
+// amqplib throws IllegalOperationError synchronously from ack and nack on
+// a channel that has closed. The broker has already returned every
+// unacked delivery of that channel to the queue. A warning line is all
+// the skip needs.
+function confirmDelivery(
+  channel: Channel,
+  message: ConsumeMessage,
+  logger: MessagingLogger,
+): void {
+  try {
+    channel.ack(message);
+  } catch {
+    logger.warn(
+      { messageId: message.properties.messageId },
+      'ack skipped, channel closed',
+    );
+  }
+}
+
+function rejectDelivery(
+  channel: Channel,
+  message: ConsumeMessage,
+  logger: MessagingLogger,
+): void {
+  try {
+    channel.nack(message, false, false);
+  } catch {
+    logger.warn(
+      { messageId: message.properties.messageId },
+      'nack skipped, channel closed',
+    );
   }
 }

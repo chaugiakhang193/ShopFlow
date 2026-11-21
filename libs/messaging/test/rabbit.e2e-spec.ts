@@ -240,4 +240,121 @@ describe('messaging against the compose RabbitMQ', () => {
       false,
     );
   });
+
+  it('returns an unacked delivery to the queue when the channel closes', async () => {
+    const queue = await channel.assertQueue('', { exclusive: true });
+    await channel.bindQueue(queue.queue, ORDERS_EXCHANGE, OrderCreated.event);
+    const data: OrderCreatedData = {
+      orderId: randomUUID(),
+      sku: 'MUG-01',
+      quantity: 1,
+    };
+    const envelope = OrderCreated.envelope(data);
+    await publishEvent(channel, envelope);
+
+    // The first consumer holds the delivery open until the test releases
+    // it. Its channel is a plain one so the test can close it mid-handler.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started: string[] = [];
+    const { lines, logger } = makeLogger();
+    const first = await connection.createChannel();
+    await consumeEvent(
+      first,
+      queue.queue,
+      OrderCreated,
+      async (received) => {
+        started.push(received.id);
+        await held;
+      },
+      logger,
+    );
+    await vi.waitFor(() => expect(started).toHaveLength(1));
+
+    // Closing the channel takes the unacked delivery back. The handler
+    // still finishes afterwards, and its late ack is skipped with a warn.
+    await first.close();
+    release();
+    await vi.waitFor(() =>
+      expect(
+        lines.some((line) => line.msg === 'ack skipped, channel closed'),
+      ).toBe(true),
+    );
+
+    const redeliveredFields: unknown[] = [];
+    const redeliveredIds: string[] = [];
+    const second = await connection.createChannel();
+    await second.consume(
+      queue.queue,
+      (message) => {
+        if (message === null) return;
+        redeliveredFields.push(message.fields);
+        const parsed = JSON.parse(message.content.toString('utf8')) as {
+          id: string;
+        };
+        redeliveredIds.push(parsed.id);
+        second.ack(message);
+      },
+      { noAck: false },
+    );
+    await vi.waitFor(() => expect(redeliveredIds).toHaveLength(1));
+    expect(redeliveredIds[0]).toBe(envelope.id);
+    expect(redeliveredFields[0]).toMatchObject({ redelivered: true });
+    await second.close();
+  });
+
+  it('keeps a prefetch of 2 while five deliveries wait', async () => {
+    const queue = await channel.assertQueue('', { exclusive: true });
+    await channel.bindQueue(queue.queue, ORDERS_EXCHANGE, OrderCreated.event);
+    for (let i = 0; i < 5; i++) {
+      await publishEvent(
+        channel,
+        OrderCreated.envelope({
+          orderId: randomUUID(),
+          sku: 'MUG-01',
+          quantity: 1,
+        }),
+      );
+    }
+
+    const gates: Array<() => void> = [];
+    const started: string[] = [];
+    const { logger } = makeLogger();
+    await consumeEvent(
+      channel,
+      queue.queue,
+      OrderCreated,
+      async (received) => {
+        started.push(received.id);
+        await new Promise<void>((resolve) => {
+          gates.push(resolve);
+        });
+      },
+      logger,
+      { prefetch: 2 },
+    );
+
+    // Two deliveries may be in flight at most. The remaining three stay in
+    // the queue until an ack frees a slot.
+    await vi.waitFor(() => expect(started).toHaveLength(2));
+    await sleep(300);
+    expect(started).toHaveLength(2);
+
+    // Each release wave starts the next pair. The fifth delivery arrives
+    // alone because only three were waiting.
+    gates.splice(0).forEach((release) => release());
+    await vi.waitFor(() => expect(started).toHaveLength(4));
+    gates.splice(0).forEach((release) => release());
+    await vi.waitFor(() => expect(started).toHaveLength(5));
+    gates.splice(0).forEach((release) => release());
+
+    await vi.waitFor(async () => {
+      const reply = await channel.checkQueue(queue.queue);
+      expect(reply.messageCount).toBe(0);
+    });
+    // Consumers of later tests on this channel must not inherit the cap.
+    await channel.prefetch(0);
+  });
 });

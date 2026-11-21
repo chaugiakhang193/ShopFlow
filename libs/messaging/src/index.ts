@@ -9,4 +9,10 @@ export {
   assertTopology,
 } from './topology.js';
 export { publishEvent } from './publish.js';
-export { consumeEvent } from './consume.js';
+export { consumeEvent, type ConsumeOptions } from './consume.js';
+export {
+  DEFAULT_PREFETCH,
+  MAX_PREFETCH,
+  MIN_PREFETCH,
+  readPrefetch,
+} from './prefetch.js';

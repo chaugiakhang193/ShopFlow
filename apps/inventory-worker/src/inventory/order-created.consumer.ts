@@ -14,6 +14,7 @@ import {
   consumeEvent,
   ORDER_CREATED_QUEUE,
   onConnectionLoss,
+  readPrefetch,
   readRabbitOptions,
 } from '@shopflow/messaging';
 import type { Logger } from 'pino';
@@ -49,12 +50,17 @@ export class OrderCreatedConsumer implements OnApplicationShutdown {
     );
     this.channel = await this.connection.createChannel();
     await assertTopology(this.channel);
+    const prefetch = readPrefetch(
+      (key) => this.config.get<string>(key),
+      'INVENTORY_PREFETCH',
+    );
     await consumeEvent(
       this.channel,
       ORDER_CREATED_QUEUE,
       OrderCreated,
       (envelope) => this.reserve(envelope),
       this.logger,
+      { prefetch },
     );
   }
 
@@ -73,9 +79,9 @@ export class OrderCreatedConsumer implements OnApplicationShutdown {
   }
 
   async onApplicationShutdown(): Promise<void> {
-    // Closing the channel first stops new deliveries. noAck marks a
-    // delivery done the moment the broker sends it. A message whose
-    // handler is still running at shutdown is not redelivered and is lost.
+    // Closing the channel first stops new deliveries. A delivery whose
+    // handler is still running has no ack yet. The broker returns it to the
+    // queue for the next consumer once the channel closes.
     if (this.channel !== undefined) {
       await this.channel.close();
     }
