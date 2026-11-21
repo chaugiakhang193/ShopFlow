@@ -6,6 +6,8 @@ export {
   ORDERS_EXCHANGE,
   ORDER_CREATED_QUEUE,
   ORDER_CREATED_ROUTING_KEY,
+  INVENTORY_RESERVED_QUEUE,
+  INVENTORY_RESERVED_ROUTING_KEY,
   assertTopology,
 } from './topology.js';
 export { publishEvent } from './publish.js';

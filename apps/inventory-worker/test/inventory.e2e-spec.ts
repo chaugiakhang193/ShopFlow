@@ -7,6 +7,8 @@ import {
   assertTopology,
   closeRabbit,
   connectRabbit,
+  INVENTORY_RESERVED_QUEUE,
+  INVENTORY_RESERVED_ROUTING_KEY,
   ORDERS_EXCHANGE,
   publishEvent,
   readRabbitOptions,
@@ -19,6 +21,8 @@ import { PINO_LOGGER } from './../src/observability/tokens.js';
 
 const lines: Record<string, unknown>[] = [];
 const fixtures: string[] = [];
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 describe('inventory-worker against the compose stack', () => {
   let app: INestApplicationContext;
@@ -59,6 +63,9 @@ describe('inventory-worker against the compose stack', () => {
     await dataSource.query('DELETE FROM stock_items WHERE sku = ANY($1)', [
       fixtures,
     ]);
+    // The worker publishes real events into the payment queue. Clearing it
+    // keeps them from reaching a payment worker started later.
+    await publisherChannel.purgeQueue(INVENTORY_RESERVED_QUEUE);
     await closeRabbit(broker);
     // The shutdown hook closes the worker's channel and connection too.
     await app.close();
@@ -107,6 +114,19 @@ describe('inventory-worker against the compose stack', () => {
     return `E2E-${randomUUID().replaceAll('-', '').toUpperCase().slice(0, 8)}`;
   }
 
+  // Each test gets its own sink queue, bound at test time. The queue only
+  // sees the events of its own test's reservation and never the events of
+  // the tests that ran before it.
+  const bindReservedSink = async (): Promise<string> => {
+    const sink = await publisherChannel.assertQueue('', { exclusive: true });
+    await publisherChannel.bindQueue(
+      sink.queue,
+      ORDERS_EXCHANGE,
+      INVENTORY_RESERVED_ROUTING_KEY,
+    );
+    return sink.queue;
+  };
+
   it('reserves the stock and marks the order RESERVED', async () => {
     const sku = nextSku();
     await createStock(sku, 5);
@@ -127,7 +147,11 @@ describe('inventory-worker against the compose stack', () => {
       ms: expect.any(Number),
     });
     await vi.waitFor(() =>
-      expect(own(envelope.id).at(-1)?.msg).toBe('inventory.reserve payload'),
+      expect(
+        own(envelope.id).some(
+          (line) => line.msg === 'inventory.reserve payload',
+        ),
+      ).toBe(true),
     );
   });
 
@@ -191,5 +215,87 @@ describe('inventory-worker against the compose stack', () => {
           line.event === 'order.created',
       ),
     ).toBe(true);
+  });
+
+  it('publishes exactly one inventory.reserved event after the commit', async () => {
+    const reservedQueue = await bindReservedSink();
+    const sku = nextSku();
+    await createStock(sku, 5);
+    const orderId = await createOrder(sku, 2);
+    const envelope = OrderCreated.envelope({ orderId, sku, quantity: 2 });
+
+    await publishEvent(publisherChannel, envelope);
+
+    await vi.waitFor(async () =>
+      expect(await statusOf(orderId)).toBe('RESERVED'),
+    );
+    // The publish follows the commit. The event can land a tick after the
+    // status change is visible.
+    const fetched = await vi.waitFor(async () => {
+      const message = await publisherChannel.get(reservedQueue, {
+        noAck: true,
+      });
+      expect(message).not.toBe(false);
+      return message as {
+        content: Buffer;
+        properties: { type: string; messageId: string };
+      };
+    });
+    const payload = JSON.parse(fetched.content.toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect(payload).toMatchObject({
+      event: 'inventory.reserved',
+      version: 1,
+      data: { orderId, sku, quantity: 2 },
+    });
+    expect(fetched.properties.type).toBe('inventory.reserved');
+    expect(fetched.properties.messageId).toBe(payload.id);
+    expect(payload.id).toMatch(UUID_PATTERN);
+
+    const reply = await publisherChannel.checkQueue(reservedQueue);
+    expect(reply.messageCount).toBe(0);
+  });
+
+  it('publishes no inventory.reserved event for OUT_OF_STOCK', async () => {
+    const reservedQueue = await bindReservedSink();
+    const sku = nextSku();
+    await createStock(sku, 1);
+    const orderId = await createOrder(sku, 2);
+
+    await publishEvent(
+      publisherChannel,
+      OrderCreated.envelope({ orderId, sku, quantity: 2 }),
+    );
+
+    await vi.waitFor(async () =>
+      expect(await statusOf(orderId)).toBe('OUT_OF_STOCK'),
+    );
+    const reply = await publisherChannel.checkQueue(reservedQueue);
+    expect(reply.messageCount).toBe(0);
+  });
+
+  it('publishes no inventory.reserved event for a skipped delivery', async () => {
+    const reservedQueue = await bindReservedSink();
+    const sku = nextSku();
+    await createStock(sku, 5);
+    const orderId = await createOrder(sku, 1, 'CONFIRMED');
+
+    await publishEvent(
+      publisherChannel,
+      OrderCreated.envelope({ orderId, sku, quantity: 1 }),
+    );
+
+    await vi.waitFor(() =>
+      expect(
+        lines.some(
+          (line) => line.phase === 'end' && line.outcome === 'skipped',
+        ),
+      ).toBe(true),
+    );
+    const reply = await publisherChannel.checkQueue(reservedQueue);
+    expect(reply.messageCount).toBe(0);
+    expect(await statusOf(orderId)).toBe('CONFIRMED');
   });
 });

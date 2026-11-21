@@ -6,13 +6,16 @@ import type { Channel } from 'amqplib';
 export const ORDERS_EXCHANGE = 'shopflow.orders';
 export const ORDER_CREATED_QUEUE = 'inventory-worker.order-created';
 export const ORDER_CREATED_ROUTING_KEY = 'order.created';
+export const INVENTORY_RESERVED_QUEUE = 'payment-worker.inventory-reserved';
+export const INVENTORY_RESERVED_ROUTING_KEY = 'inventory.reserved';
 
 /**
- * assertTopology declares the exchange, the queue and their binding, and is
- * safe to run from every app at boot. Both the publisher and the worker run
- * it because a message published while no queue is bound is dropped as
- * unroutable. The publisher must not depend on the worker having started
- * first. Re-declaring an existing queue with the same arguments is a no-op.
+ * assertTopology declares the exchange, every queue and their bindings,
+ * and is safe to run from every app at boot. All publishers and workers
+ * run it because a message published while no queue is bound is dropped
+ * as unroutable. The publisher must not depend on a worker having started
+ * first. Re-declaring an existing queue with the same arguments is a
+ * no-op.
  */
 export async function assertTopology(channel: Channel): Promise<void> {
   await channel.assertExchange(ORDERS_EXCHANGE, 'topic', { durable: true });
@@ -28,5 +31,14 @@ export async function assertTopology(channel: Channel): Promise<void> {
     ORDER_CREATED_QUEUE,
     ORDERS_EXCHANGE,
     ORDER_CREATED_ROUTING_KEY,
+  );
+  await channel.assertQueue(INVENTORY_RESERVED_QUEUE, {
+    durable: true,
+    arguments: { 'x-queue-type': 'quorum' },
+  });
+  await channel.bindQueue(
+    INVENTORY_RESERVED_QUEUE,
+    ORDERS_EXCHANGE,
+    INVENTORY_RESERVED_ROUTING_KEY,
   );
 }
