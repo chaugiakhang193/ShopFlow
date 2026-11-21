@@ -4,7 +4,7 @@ import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module.js';
 import { configureHttp } from './http/configure-http.js';
-import { PinoNestLogger } from './observability/pino-nest-logger.js';
+import { PinoNestLogger } from '@shopflow/common';
 
 async function bootstrap(): Promise<void> {
   // bufferLogs holds the lines Nest writes while the module graph is built

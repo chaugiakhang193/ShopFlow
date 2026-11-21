@@ -11,8 +11,8 @@ export interface PostgresOptions {
 /**
  * readPostgresOptions turns the five POSTGRES_* variables into the connection
  * options shared by the running app and the migration CLI. The getter decides
- * where each value comes from: ConfigService in the app, process.env in the
- * CLI data source.
+ * where each value comes from. ConfigService fills it in the app, and
+ * process.env fills it in the CLI data source.
  */
 export function readPostgresOptions(
   get: (key: string) => string,

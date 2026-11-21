@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { getContext } from '@shopflow/boundary';
+import { createPinoLogger } from '@shopflow/common';
 import type { Request, Response } from 'express';
-import { createPinoLogger } from './pino-logger.js';
 import { RequestContextMiddleware } from './request-context.middleware.js';
 
 interface FakeResponse extends EventEmitter {
@@ -38,7 +38,7 @@ function setup() {
     },
   };
   const middleware = new RequestContextMiddleware(
-    createPinoLogger('info', sink),
+    createPinoLogger('order-service', 'info', sink),
   );
   return { middleware, lines };
 }

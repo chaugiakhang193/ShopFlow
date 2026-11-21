@@ -1,13 +1,13 @@
 import { Global, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createBoundary, type Boundary } from '@shopflow/boundary';
+import { createPinoLogger, PinoNestLogger } from '@shopflow/common';
 import type { Logger } from 'pino';
-import { createPinoLogger } from './pino-logger.js';
-import { PinoNestLogger } from './pino-nest-logger.js';
 import { RequestContextMiddleware } from './request-context.middleware.js';
 import { BOUNDARY, PINO_LOGGER } from './tokens.js';
 
 const DEFAULT_LOG_LEVEL = 'info';
+const SERVICE_NAME = 'order-service';
 
 /**
  * ObservabilityModule owns the service's single pino logger and the
@@ -22,7 +22,10 @@ const DEFAULT_LOG_LEVEL = 'info';
       provide: PINO_LOGGER,
       inject: [ConfigService],
       useFactory: (config: ConfigService): Logger =>
-        createPinoLogger(config.get<string>('LOG_LEVEL') ?? DEFAULT_LOG_LEVEL),
+        createPinoLogger(
+          SERVICE_NAME,
+          config.get<string>('LOG_LEVEL') ?? DEFAULT_LOG_LEVEL,
+        ),
     },
     {
       provide: BOUNDARY,

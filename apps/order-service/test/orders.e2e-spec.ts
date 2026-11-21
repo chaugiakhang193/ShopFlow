@@ -5,7 +5,7 @@ import request from 'supertest';
 import { DataSource } from 'typeorm';
 import { AppModule } from './../src/app.module.js';
 import { configureHttp } from './../src/http/configure-http.js';
-import { createPinoLogger } from './../src/observability/pino-logger.js';
+import { createPinoLogger } from '@shopflow/common';
 import { PINO_LOGGER } from './../src/observability/tokens.js';
 import { SimulatedNotification } from './../src/orders/simulated-notification.js';
 import { SimulatedPaymentError } from './../src/orders/simulated-payment.js';
@@ -80,7 +80,7 @@ describe('POST /orders against the compose Postgres', () => {
       imports: [AppModule],
     })
       .overrideProvider(PINO_LOGGER)
-      .useValue(createPinoLogger('debug', sink))
+      .useValue(createPinoLogger('order-service', 'debug', sink))
       .overrideProvider(SimulatedPayment)
       .useValue(payment)
       .overrideProvider(SimulatedNotification)

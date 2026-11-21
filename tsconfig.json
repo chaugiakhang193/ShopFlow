@@ -25,6 +25,9 @@
     "paths": {
       "@shopflow/boundary": [
         "./libs/boundary/src/index.ts"
+      ],
+      "@shopflow/common": [
+        "./libs/common/src/index.ts"
       ]
     }
   },
@@ -38,6 +41,9 @@
     },
     {
       "path": "./libs/boundary/tsconfig.spec.json"
+    },
+    {
+      "path": "./libs/common/tsconfig.spec.json"
     }
   ]
 }

@@ -1,9 +1,9 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test, TestingModule } from '@nestjs/testing';
+import { createPinoLogger } from '@shopflow/common';
 import request from 'supertest';
 import { AppModule } from './../src/app.module.js';
 import { configureHttp } from './../src/http/configure-http.js';
-import { createPinoLogger } from './../src/observability/pino-logger.js';
 import { PINO_LOGGER } from './../src/observability/tokens.js';
 
 const UUID_PATTERN =
@@ -23,7 +23,7 @@ describe('GET /health against the compose Postgres', () => {
       imports: [AppModule],
     })
       .overrideProvider(PINO_LOGGER)
-      .useValue(createPinoLogger('debug', sink))
+      .useValue(createPinoLogger('order-service', 'debug', sink))
       .compile();
 
     app = moduleFixture.createNestApplication<NestExpressApplication>({

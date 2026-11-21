@@ -4,11 +4,11 @@ import type { NextFunction, Request, Response } from 'express';
 import { RequestContextMiddleware } from '../observability/request-context.middleware.js';
 
 /**
- * configureHttp wires the request pipeline in one place for the real app and
- * the e2e suites, which create their apps with bodyParser: false. The request
- * context middleware is registered ahead of the body parsers, so even a
- * request whose JSON the parser rejects carries a request id in its response
- * header and in its start and end log lines.
+ * configureHttp wires the request pipeline in one place for the real app
+ * and the e2e suites. The suites create their apps with bodyParser:
+ * false. The request context middleware is registered ahead of the body
+ * parsers, and even a request whose JSON the parser rejects carries a
+ * request id in its response header and in its start and end log lines.
  */
 export function configureHttp(app: NestExpressApplication): void {
   const requestContext = app.get(RequestContextMiddleware);
