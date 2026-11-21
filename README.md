@@ -52,6 +52,7 @@ be checked out and run on their own.
 
 - [Day 01 — From a health check to checkout](docs/day01/README.md)
 - [Day 02 — Measuring the synchronous checkout](docs/day02/README.md)
+- [Day 03 — Moving stock reservation out of the request](docs/day03/README.md)
 
 ## Quickstart
 
