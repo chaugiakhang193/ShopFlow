@@ -31,6 +31,9 @@
       ],
       "@shopflow/contracts": [
         "./libs/contracts/src/index.ts"
+      ],
+      "@shopflow/messaging": [
+        "./libs/messaging/src/index.ts"
       ]
     }
   },
@@ -50,6 +53,9 @@
     },
     {
       "path": "./libs/contracts/tsconfig.spec.json"
+    },
+    {
+      "path": "./libs/messaging/tsconfig.spec.json"
     }
   ]
 }
