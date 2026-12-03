@@ -78,4 +78,24 @@ export class OrderStatusGateway
       'socket disconnected from the gateway',
     );
   }
+
+  /**
+   * emitOrderStatus pushes one committed order status into the owner's
+   * room. The payload carries the order and the moment the worker
+   * recorded the status, never the user id: the room already names the
+   * recipient.
+   */
+  emitOrderStatus(
+    data: { orderId: string; userId: string; status: string },
+    occurredAt: string,
+  ): void {
+    if (this.server === undefined) {
+      throw new Error('OrderStatusGateway.emitOrderStatus ran before init');
+    }
+    this.server.to(roomOf(data.userId)).emit('order.status', {
+      orderId: data.orderId,
+      status: data.status,
+      occurredAt,
+    });
+  }
 }
