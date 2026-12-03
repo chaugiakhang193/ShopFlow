@@ -1,8 +1,9 @@
 import { Test } from '@nestjs/testing';
-import type { ChannelModel, ConfirmChannel } from 'amqplib';
+import type { Channel, ChannelModel, ConfirmChannel } from 'amqplib';
 import { createPinoLogger, readPostgresOptions } from '@shopflow/common';
 import {
   InventoryReserved,
+  OrderStatusChanged,
   type InventoryReservedData,
 } from '@shopflow/contracts';
 import {
@@ -10,9 +11,11 @@ import {
   closeRabbit,
   connectRabbit,
   INVENTORY_RESERVED_QUEUE,
+  ORDERS_EXCHANGE,
   publishEvent,
   readRabbitOptions,
 } from '@shopflow/messaging';
+import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { AppModule } from './../src/app.module.js';
@@ -93,13 +96,32 @@ describe('payment-worker against the compose stack', () => {
     sku: string,
     quantity: number,
     status: string,
+    userId: string | null = null,
   ): Promise<string> => {
     const id = randomUUID();
     await fixtureDb.query(
-      'INSERT INTO orders (id, sku, quantity, status) VALUES ($1, $2, $3, $4)',
-      [id, sku, quantity, status],
+      'INSERT INTO orders (id, sku, quantity, user_id, status) VALUES ($1, $2, $3, $4, $5)',
+      [id, sku, quantity, userId, status],
     );
     return id;
+  };
+
+  const bindStatusSink = async (): Promise<string> => {
+    const sink = await publisherChannel.assertQueue('', { exclusive: true });
+    await publisherChannel.bindQueue(
+      sink.queue,
+      ORDERS_EXCHANGE,
+      OrderStatusChanged.event,
+    );
+    return sink.queue;
+  };
+
+  const takeStatusMessage = async (queue: string) => {
+    return vi.waitFor(async () => {
+      const message = await publisherChannel.get(queue, { noAck: true });
+      expect(message).not.toBe(false);
+      return message as { content: Buffer; properties: { type: string } };
+    });
   };
 
   // A RESERVED order carries stock the reservation already took. The
@@ -129,6 +151,11 @@ describe('payment-worker against the compose stack', () => {
 
   const own = (reqId: string) => lines.filter((line) => line.reqId === reqId);
 
+  // Only the error lines of one delivery are counted. A failure elsewhere
+  // in the worker's log does not change them.
+  const errorsOf = (reqId: string) =>
+    own(reqId).filter((line) => line.level === 50);
+
   function nextSku(): string {
     return `E2E-${randomUUID().replaceAll('-', '').toUpperCase().slice(0, 8)}`;
   }
@@ -139,6 +166,22 @@ describe('payment-worker against the compose stack', () => {
     const envelope = InventoryReserved.envelope(data);
     await publishEvent(publisherChannel, envelope);
     return envelope.id;
+  };
+
+  const startWithSingleDelivery = async (
+    consumer: InventoryReservedConsumer,
+  ) => {
+    vi.stubEnv('PAYMENT_PREFETCH', '1');
+    try {
+      await consumer.start();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const channels = consumer as unknown as {
+      channel: Channel;
+      publishChannel: ConfirmChannel;
+    };
+    return channels;
   };
 
   it('confirms a reserved order after a successful charge', async () => {
@@ -227,6 +270,177 @@ describe('payment-worker against the compose stack', () => {
       );
       expect(await statusOf(orderId)).toBe('CONFIRMED');
       expect(await stockOf(sku)).toBe(5);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('publishes the CONFIRMED status with the owner after the commit', async () => {
+    const app = await makeApp(
+      new SimulatedPayment({ delayMs: 0, fails: false }),
+    );
+    lines.length = 0;
+    await app.get(InventoryReservedConsumer).start();
+    try {
+      const sink = await bindStatusSink();
+      const sku = nextSku();
+      await createStock(sku, 5);
+      await deductStock(sku, 1);
+      const orderId = await createOrder(sku, 1, 'RESERVED', 'alice');
+      await publishReserved({ orderId, sku, quantity: 1 });
+
+      await vi.waitFor(async () =>
+        expect(await statusOf(orderId)).toBe('CONFIRMED'),
+      );
+      const fetched = await takeStatusMessage(sink);
+
+      expect(fetched.properties.type).toBe('order.status-changed');
+      expect(JSON.parse(fetched.content.toString('utf8'))).toMatchObject({
+        event: 'order.status-changed',
+        version: 1,
+        data: { orderId, userId: 'alice', status: 'CONFIRMED' },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('publishes the PAYMENT_FAILED status for a declined charge', async () => {
+    const app = await makeApp(
+      new SimulatedPayment({ delayMs: 0, fails: true }),
+    );
+    lines.length = 0;
+    await app.get(InventoryReservedConsumer).start();
+    try {
+      const sink = await bindStatusSink();
+      const sku = nextSku();
+      await createStock(sku, 5);
+      await deductStock(sku, 1);
+      const orderId = await createOrder(sku, 1, 'RESERVED', 'alice');
+      await publishReserved({ orderId, sku, quantity: 1 });
+
+      await vi.waitFor(async () =>
+        expect(await statusOf(orderId)).toBe('PAYMENT_FAILED'),
+      );
+      const fetched = await takeStatusMessage(sink);
+      expect(JSON.parse(fetched.content.toString('utf8'))).toMatchObject({
+        event: 'order.status-changed',
+        data: { orderId, userId: 'alice', status: 'PAYMENT_FAILED' },
+      });
+      expect(await stockOf(sku)).toBe(5);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('publishes no status event for an order without an owner', async () => {
+    const app = await makeApp(
+      new SimulatedPayment({ delayMs: 0, fails: false }),
+    );
+    lines.length = 0;
+    await app.get(InventoryReservedConsumer).start();
+    try {
+      const sink = await bindStatusSink();
+      const sku = nextSku();
+      await createStock(sku, 5);
+      await deductStock(sku, 1);
+      const orderId = await createOrder(sku, 1, 'RESERVED');
+      await publishReserved({ orderId, sku, quantity: 1 });
+
+      await vi.waitFor(async () =>
+        expect(await statusOf(orderId)).toBe('CONFIRMED'),
+      );
+      const reply = await publisherChannel.checkQueue(sink);
+      expect(reply.messageCount).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('acks the settled order when its status confirm fails', async () => {
+    const app = await makeApp(
+      new SimulatedPayment({ delayMs: 0, fails: false }),
+    );
+    lines.length = 0;
+    const consumer = app.get(InventoryReservedConsumer);
+    try {
+      const { channel, publishChannel } =
+        await startWithSingleDelivery(consumer);
+      const ack = vi.spyOn(channel, 'ack');
+      const fault = new Error('simulated status confirm failure');
+      const publish = vi
+        .spyOn(publishChannel, 'publish')
+        .mockImplementationOnce((_exchange, _key, _body, _options, confirm) => {
+          assert(confirm);
+          confirm(fault, {});
+          return true;
+        });
+
+      const statusQueue = await bindStatusSink();
+      const sku = nextSku();
+      await createStock(sku, 5);
+      await deductStock(sku, 2);
+      const orderId = await createOrder(sku, 1, 'RESERVED', 'alice');
+      const nextOrderId = await createOrder(sku, 1, 'RESERVED', 'alice');
+      const eventId = await publishReserved({ orderId, sku, quantity: 1 });
+      await publishReserved({ orderId: nextOrderId, sku, quantity: 1 });
+
+      // With prefetch 1, the broker must release the first delivery's
+      // credit before the worker can publish the next order's status.
+      const message = await takeStatusMessage(statusQueue);
+      expect(JSON.parse(message.content.toString('utf8'))).toMatchObject({
+        data: { orderId: nextOrderId, status: 'CONFIRMED' },
+      });
+      expect(await statusOf(orderId)).toBe('CONFIRMED');
+      expect(publish.mock.calls[0]?.[1]).toBe(OrderStatusChanged.event);
+      expect(errorsOf(eventId)).toMatchObject([
+        {
+          op: 'payment.publish-status',
+          phase: 'error',
+          err: expect.objectContaining({ message: fault.message }),
+        },
+      ]);
+      expect(ack).toHaveBeenCalledWith(
+        expect.objectContaining({
+          properties: expect.objectContaining({ messageId: eventId }),
+        }),
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('keeps the order confirmed and the delivery acked when the owner id is an empty string', async () => {
+    const app = await makeApp(
+      new SimulatedPayment({ delayMs: 0, fails: false }),
+    );
+    lines.length = 0;
+    try {
+      const consumer = app.get(InventoryReservedConsumer);
+      const { channel } = await startWithSingleDelivery(consumer);
+      const ack = vi.spyOn(channel, 'ack');
+      const statusQueue = await bindStatusSink();
+      const sku = nextSku();
+      await createStock(sku, 5);
+      await deductStock(sku, 2);
+      const orderId = await createOrder(sku, 1, 'RESERVED', '');
+      const nextOrderId = await createOrder(sku, 1, 'RESERVED', 'alice');
+      const eventId = await publishReserved({ orderId, sku, quantity: 1 });
+      await publishReserved({ orderId: nextOrderId, sku, quantity: 1 });
+
+      const message = await takeStatusMessage(statusQueue);
+      expect(JSON.parse(message.content.toString('utf8'))).toMatchObject({
+        data: { orderId: nextOrderId, status: 'CONFIRMED' },
+      });
+      expect(await statusOf(orderId)).toBe('CONFIRMED');
+      expect(errorsOf(eventId)).toMatchObject([
+        { orderId, err: { type: 'ZodError', stack: expect.any(String) } },
+      ]);
+      expect(ack).toHaveBeenCalledWith(
+        expect.objectContaining({
+          properties: expect.objectContaining({ messageId: eventId }),
+        }),
+      );
     } finally {
       await app.close();
     }

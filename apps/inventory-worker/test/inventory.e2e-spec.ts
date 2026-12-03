@@ -2,7 +2,7 @@ import type { INestApplicationContext } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type { ChannelModel, ConfirmChannel } from 'amqplib';
 import { createPinoLogger } from '@shopflow/common';
-import { OrderCreated } from '@shopflow/contracts';
+import { OrderCreated, OrderStatusChanged } from '@shopflow/contracts';
 import {
   assertTopology,
   closeRabbit,
@@ -83,11 +83,12 @@ describe('inventory-worker against the compose stack', () => {
     sku: string,
     quantity: number,
     status = 'PENDING',
+    userId: string | null = null,
   ): Promise<string> => {
     const id = randomUUID();
     await dataSource.query(
-      'INSERT INTO orders (id, sku, quantity, status) VALUES ($1, $2, $3, $4)',
-      [id, sku, quantity, status],
+      'INSERT INTO orders (id, sku, quantity, user_id, status) VALUES ($1, $2, $3, $4, $5)',
+      [id, sku, quantity, userId, status],
     );
     return id;
   };
@@ -297,5 +298,179 @@ describe('inventory-worker against the compose stack', () => {
     const reply = await publisherChannel.checkQueue(reservedQueue);
     expect(reply.messageCount).toBe(0);
     expect(await statusOf(orderId)).toBe('CONFIRMED');
+  });
+
+  // Both routing keys on one sink queue make the publish order readable:
+  // a topic exchange delivers to a queue in publish order.
+  const bindStatusAndReservedSink = async (): Promise<string> => {
+    const sink = await publisherChannel.assertQueue('', { exclusive: true });
+    await publisherChannel.bindQueue(
+      sink.queue,
+      ORDERS_EXCHANGE,
+      OrderStatusChanged.event,
+    );
+    await publisherChannel.bindQueue(
+      sink.queue,
+      ORDERS_EXCHANGE,
+      INVENTORY_RESERVED_ROUTING_KEY,
+    );
+    return sink.queue;
+  };
+
+  const takeSinkMessage = async (queue: string) => {
+    const message = await vi.waitFor(async () => {
+      const delivery = await publisherChannel.get(queue, { noAck: true });
+      expect(delivery).not.toBe(false);
+      return delivery as { content: Buffer; properties: { type: string } };
+    });
+    return message;
+  };
+
+  it('publishes the RESERVED status before inventory.reserved', async () => {
+    const sink = await bindStatusAndReservedSink();
+    const sku = nextSku();
+    await createStock(sku, 5);
+    const orderId = await createOrder(sku, 1, 'PENDING', 'alice');
+    const envelope = OrderCreated.envelope({ orderId, sku, quantity: 1 });
+
+    await publishEvent(publisherChannel, envelope);
+
+    await vi.waitFor(async () =>
+      expect(await statusOf(orderId)).toBe('RESERVED'),
+    );
+    const first = await takeSinkMessage(sink);
+    const second = await takeSinkMessage(sink);
+
+    expect(first.properties.type).toBe('order.status-changed');
+    expect(JSON.parse(first.content.toString('utf8'))).toMatchObject({
+      event: 'order.status-changed',
+      version: 1,
+      data: { orderId, userId: 'alice', status: 'RESERVED' },
+    });
+    expect(second.properties.type).toBe('inventory.reserved');
+    const reply = await publisherChannel.checkQueue(sink);
+    expect(reply.messageCount).toBe(0);
+  });
+
+  it('publishes no second status event when the delivery comes back', async () => {
+    const sink = await bindStatusAndReservedSink();
+    const sku = nextSku();
+    await createStock(sku, 5);
+    const orderId = await createOrder(sku, 1, 'PENDING', 'alice');
+    const envelope = OrderCreated.envelope({ orderId, sku, quantity: 1 });
+
+    // The same envelope twice stands in for a redelivery: the second run
+    // finds the order no longer PENDING and must stay silent.
+    await publishEvent(publisherChannel, envelope);
+    await publishEvent(publisherChannel, envelope);
+
+    await vi.waitFor(async () =>
+      expect(await statusOf(orderId)).toBe('RESERVED'),
+    );
+    await vi.waitFor(() =>
+      expect(
+        own(envelope.id).some(
+          (line) => line.phase === 'end' && line.outcome === 'skipped',
+        ),
+      ).toBe(true),
+    );
+    await takeSinkMessage(sink);
+    await takeSinkMessage(sink);
+    const reply = await publisherChannel.checkQueue(sink);
+    expect(reply.messageCount).toBe(0);
+  });
+
+  it('publishes no status event for an order without an owner', async () => {
+    const statusSink = await publisherChannel.assertQueue('', {
+      exclusive: true,
+    });
+    await publisherChannel.bindQueue(
+      statusSink.queue,
+      ORDERS_EXCHANGE,
+      OrderStatusChanged.event,
+    );
+    const reservedSink = await publisherChannel.assertQueue('', {
+      exclusive: true,
+    });
+    await publisherChannel.bindQueue(
+      reservedSink.queue,
+      ORDERS_EXCHANGE,
+      INVENTORY_RESERVED_ROUTING_KEY,
+    );
+    const sku = nextSku();
+    await createStock(sku, 5);
+    const orderId = await createOrder(sku, 1);
+    const envelope = OrderCreated.envelope({ orderId, sku, quantity: 1 });
+
+    await publishEvent(publisherChannel, envelope);
+
+    await vi.waitFor(async () =>
+      expect(await statusOf(orderId)).toBe('RESERVED'),
+    );
+    const reserved = await takeSinkMessage(reservedSink.queue);
+    expect(reserved.properties.type).toBe('inventory.reserved');
+    const reply = await publisherChannel.checkQueue(statusSink.queue);
+    expect(reply.messageCount).toBe(0);
+  });
+
+  it('publishes an OUT_OF_STOCK status for an order without stock', async () => {
+    const statusSink = await publisherChannel.assertQueue('', {
+      exclusive: true,
+    });
+    await publisherChannel.bindQueue(
+      statusSink.queue,
+      ORDERS_EXCHANGE,
+      OrderStatusChanged.event,
+    );
+    const sku = nextSku();
+    await createStock(sku, 1);
+    const orderId = await createOrder(sku, 2, 'PENDING', 'alice');
+
+    await publishEvent(
+      publisherChannel,
+      OrderCreated.envelope({ orderId, sku, quantity: 2 }),
+    );
+
+    await vi.waitFor(async () =>
+      expect(await statusOf(orderId)).toBe('OUT_OF_STOCK'),
+    );
+    const status = await takeSinkMessage(statusSink.queue);
+    expect(JSON.parse(status.content.toString('utf8'))).toMatchObject({
+      event: 'order.status-changed',
+      data: { orderId, userId: 'alice', status: 'OUT_OF_STOCK' },
+    });
+  });
+
+  it('keeps the delivery and publishes inventory.reserved when the owner id is an empty string', async () => {
+    const sink = await bindStatusAndReservedSink();
+    const sku = nextSku();
+    await createStock(sku, 5);
+    const orderId = await createOrder(sku, 1, 'PENDING', '');
+    const envelope = OrderCreated.envelope({ orderId, sku, quantity: 1 });
+
+    await publishEvent(publisherChannel, envelope);
+
+    await vi.waitFor(async () =>
+      expect(await statusOf(orderId)).toBe('RESERVED'),
+    );
+    // The empty owner id fits no status event. That failure belongs to
+    // the notification, and the delivery still ends with
+    // inventory.reserved.
+    const message = await takeSinkMessage(sink);
+    expect(message.properties.type).toBe('inventory.reserved');
+    expect(
+      lines.filter(
+        (line) =>
+          line.msg === 'delivery rejected' && line.messageId === envelope.id,
+      ),
+    ).toEqual([]);
+    const failures = own(envelope.id).filter((line) => line.level === 50);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({
+      orderId,
+      err: { type: 'ZodError', stack: expect.any(String) },
+    });
+    const reply = await publisherChannel.checkQueue(sink);
+    expect(reply.messageCount).toBe(0);
   });
 });

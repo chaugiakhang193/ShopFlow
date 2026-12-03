@@ -10,3 +10,9 @@ export {
   InventoryReservedDataSchema,
 } from './inventory-reserved.js';
 export type { InventoryReservedData } from './inventory-reserved.js';
+export {
+  OrderStatusChanged,
+  OrderStatusChangedDataSchema,
+  OrderStatusChangedStatusSchema,
+} from './order-status-changed.js';
+export type { OrderStatusChangedData } from './order-status-changed.js';

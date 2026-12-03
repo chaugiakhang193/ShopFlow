@@ -5,10 +5,13 @@ import { DataSource } from 'typeorm';
  * The outcome of one reservation attempt. skipped covers both a delivery
  * the worker has already handled (status moved on) and an order id that
  * does not exist. Both are logged through the boundary summary and need
- * no retry.
+ * no retry. userId is the owner the order row stores, null for rows
+ * written before orders carried an owner.
  */
 export type ReserveOutcome =
-  { kind: 'reserved' } | { kind: 'out-of-stock' } | { kind: 'skipped' };
+  | { kind: 'reserved'; userId: string | null }
+  | { kind: 'out-of-stock'; userId: string | null }
+  | { kind: 'skipped' };
 
 @Injectable()
 export class InventoryRepository {
@@ -29,13 +32,15 @@ export class InventoryRepository {
     quantity: number,
   ): Promise<ReserveOutcome> {
     return this.dataSource.transaction('READ COMMITTED', async (manager) => {
-      const locked: { id: string }[] = await manager.query(
-        `SELECT id FROM orders WHERE id = $1 AND status = 'PENDING' FOR UPDATE`,
-        [orderId],
-      );
+      const locked: { id: string; user_id: string | null }[] =
+        await manager.query(
+          `SELECT id, user_id FROM orders WHERE id = $1 AND status = 'PENDING' FOR UPDATE`,
+          [orderId],
+        );
       if (locked.length === 0) {
         return { kind: 'skipped' };
       }
+      const userId = locked[0].user_id;
 
       // The UPDATE is wrapped in a SELECT because TypeORM's Postgres
       // runner returns [rows, rowCount] for UPDATE commands. Reading the
@@ -55,14 +60,14 @@ export class InventoryRepository {
           `UPDATE orders SET status = 'OUT_OF_STOCK' WHERE id = $1;`,
           [orderId],
         );
-        return { kind: 'out-of-stock' };
+        return { kind: 'out-of-stock', userId };
       }
 
       await manager.query(
         `UPDATE orders SET status = 'RESERVED' WHERE id = $1;`,
         [orderId],
       );
-      return { kind: 'reserved' };
+      return { kind: 'reserved', userId };
     });
   }
 }

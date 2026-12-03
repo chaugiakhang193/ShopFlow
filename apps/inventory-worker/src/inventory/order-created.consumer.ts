@@ -1,12 +1,14 @@
 import { Inject, Injectable, type OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Channel, ChannelModel, ConfirmChannel } from 'amqplib';
-import { runWithContext, type Boundary } from '@shopflow/boundary';
+import { getContext, runWithContext, type Boundary } from '@shopflow/boundary';
 import {
   InventoryReserved,
+  OrderStatusChanged,
   type EventEnvelope,
   type InventoryReservedData,
   type OrderCreatedData,
+  type OrderStatusChangedData,
   OrderCreated,
 } from '@shopflow/contracts';
 import {
@@ -37,6 +39,7 @@ export class OrderCreatedConsumer implements OnApplicationShutdown {
   private connection: ChannelModel | undefined;
   private channel: Channel | undefined;
   private publishChannel: ConfirmChannel | undefined;
+  private statusChannel: ConfirmChannel | undefined;
 
   constructor(
     private readonly repository: InventoryRepository,
@@ -54,10 +57,16 @@ export class OrderCreatedConsumer implements OnApplicationShutdown {
       process.exit(code),
     );
     this.channel = await this.connection.createChannel();
-    // Publishes run on their own confirm channel. A confirm for one
-    // message and a delivery error on the consume channel have separate
-    // error lifecycles, and one channel per job keeps them apart.
     this.publishChannel = await this.connection.createConfirmChannel();
+    // A closed status channel must leave the payment event publisher usable.
+    const statusChannel = await this.connection.createConfirmChannel();
+    this.statusChannel = statusChannel;
+    statusChannel.on('error', (error: Error) => {
+      this.logger.warn({ err: error }, 'inventory status channel error');
+    });
+    statusChannel.once('close', () => {
+      this.statusChannel = undefined;
+    });
     await assertTopology(this.channel);
     const prefetch = readPrefetch(
       (key) => this.config.get<string>(key),
@@ -84,19 +93,69 @@ export class OrderCreatedConsumer implements OnApplicationShutdown {
         () => this.repository.reserve(orderId, sku, quantity),
         { summarize: (reserved) => ({ outcome: reserved.kind }) },
       );
-      // The event leaves only after the transaction committed. A delivery
+      // Both events leave only after the transaction committed. A delivery
       // that comes back later finds the order no longer PENDING and skips.
-      // The publish does not repeat.
-      if (outcome.kind !== 'reserved') {
-        return;
+      // The publishes do not repeat. The status goes out first: a gateway
+      // that joins mid-order then sees CONFIRMED never ahead of RESERVED.
+      if (outcome.kind !== 'skipped' && outcome.userId !== null) {
+        const status =
+          outcome.kind === 'reserved'
+            ? ('RESERVED' as const)
+            : ('OUT_OF_STOCK' as const);
+        await this.notifyStatus(orderId, outcome.userId, status);
       }
-      const event = InventoryReserved.envelope({ orderId, sku, quantity });
-      await this.boundary.call(
-        'inventory.publish-reserved',
-        { orderId, eventId: event.id },
-        () => this.publishReserved(event),
-      );
+      if (outcome.kind === 'reserved') {
+        const event = InventoryReserved.envelope({ orderId, sku, quantity });
+        await this.boundary.call(
+          'inventory.publish-reserved',
+          { orderId, eventId: event.id },
+          () => this.publishReserved(event),
+        );
+      }
     });
+  }
+
+  /**
+   * notifyStatus publishes one order.status-changed event. The owner id
+   * comes from the database, and a value outside the contract, such as an
+   * empty string, produces no event. That failure is logged once here. A
+   * failed publish is logged by boundary.call. Neither failure rejects
+   * the delivery. The reservation is already committed, and
+   * inventory.reserved still has to go out.
+   */
+  private async notifyStatus(
+    orderId: string,
+    userId: string,
+    status: OrderStatusChangedData['status'],
+  ): Promise<void> {
+    let event: EventEnvelope<'order.status-changed', OrderStatusChangedData>;
+    try {
+      event = OrderStatusChanged.envelope({ orderId, userId, status });
+    } catch (error) {
+      this.logger.error(
+        { reqId: getContext()?.reqId, orderId, userId, err: error },
+        'order status event invalid, not published',
+      );
+      return;
+    }
+    try {
+      await this.boundary.call(
+        'inventory.publish-status',
+        { orderId, eventId: event.id },
+        () => this.publishStatus(event),
+      );
+    } catch {
+      // boundary.call has already logged the failure with its stack.
+    }
+  }
+
+  private publishStatus(
+    envelope: EventEnvelope<'order.status-changed', OrderStatusChangedData>,
+  ): Promise<void> {
+    if (this.statusChannel === undefined) {
+      throw new Error('inventory status publish channel is unavailable');
+    }
+    return publishEvent(this.statusChannel, envelope);
   }
 
   private publishReserved(
@@ -113,14 +172,14 @@ export class OrderCreatedConsumer implements OnApplicationShutdown {
     // delivery whose handler is still running has no ack yet. The broker
     // returns it to the queue for the next consumer once the channel
     // closes.
-    if (this.channel !== undefined) {
-      await this.channel.close();
-    }
-    if (this.publishChannel !== undefined) {
-      await this.publishChannel.close();
-    }
-    if (this.connection !== undefined) {
-      await closeRabbit(this.connection);
+    try {
+      await this.channel?.close();
+      await this.statusChannel?.close();
+      await this.publishChannel?.close();
+    } finally {
+      if (this.connection !== undefined) {
+        await closeRabbit(this.connection);
+      }
     }
   }
 }

@@ -1,11 +1,13 @@
 import { Inject, Injectable, type OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import type { Channel, ChannelModel } from 'amqplib';
-import { runWithContext, type Boundary } from '@shopflow/boundary';
+import type { Channel, ChannelModel, ConfirmChannel } from 'amqplib';
+import { getContext, runWithContext, type Boundary } from '@shopflow/boundary';
 import {
   InventoryReserved,
+  OrderStatusChanged,
   type EventEnvelope,
   type InventoryReservedData,
+  type OrderStatusChangedData,
 } from '@shopflow/contracts';
 import {
   assertTopology,
@@ -14,6 +16,7 @@ import {
   consumeEvent,
   INVENTORY_RESERVED_QUEUE,
   onConnectionLoss,
+  publishEvent,
   readPrefetch,
   readRabbitOptions,
 } from '@shopflow/messaging';
@@ -27,15 +30,17 @@ import {
 
 /**
  * InventoryReservedConsumer owns the worker's broker lifecycle. It
- * connects, declares the topology, consumes inventory.reserved events and
- * closes channel and connection again on shutdown. Each delivery runs
- * inside a log context keyed by the envelope id, the same id the
- * inventory worker logged when it published the event.
+ * connects, declares the topology, consumes inventory.reserved events,
+ * publishes the settled order status, and closes channels and connection
+ * again on shutdown. Each delivery runs inside a log context keyed by the
+ * envelope id, the same id the inventory worker logged when it published
+ * the event.
  */
 @Injectable()
 export class InventoryReservedConsumer implements OnApplicationShutdown {
   private connection: ChannelModel | undefined;
   private channel: Channel | undefined;
+  private publishChannel: ConfirmChannel | undefined;
 
   constructor(
     private readonly repository: PaymentRepository,
@@ -55,6 +60,9 @@ export class InventoryReservedConsumer implements OnApplicationShutdown {
     );
     this.channel = await this.connection.createChannel();
     await assertTopology(this.channel);
+    // Status publishes run on their own confirm channel, the same split
+    // the inventory worker keeps between consuming and publishing.
+    this.publishChannel = await this.connection.createConfirmChannel();
     const prefetch = readPrefetch(
       (key) => this.config.get<string>(key),
       'PAYMENT_PREFETCH',
@@ -94,21 +102,70 @@ export class InventoryReservedConsumer implements OnApplicationShutdown {
       }
 
       const status = declined ? 'PAYMENT_FAILED' : 'CONFIRMED';
-      await this.boundary.call(
+      const outcome = await this.boundary.call(
         'payment.settle',
         { orderId, sku, quantity, status },
         () => this.repository.settle(orderId, sku, quantity, status),
-        { summarize: (outcome) => ({ outcome: outcome.kind }) },
+        { summarize: (settled) => ({ outcome: settled.kind }) },
       );
+      if (outcome.kind !== 'skipped' && outcome.userId !== null) {
+        await this.notifyStatus(orderId, outcome.userId, status);
+      }
     });
   }
 
+  /**
+   * notifyStatus publishes one order.status-changed event. The owner id
+   * comes from the database, and a value outside the contract, such as an
+   * empty string, produces no event. That failure is logged once here. A
+   * failed publish is logged by boundary.call. Neither failure rejects
+   * the delivery. The settlement is already committed.
+   */
+  private async notifyStatus(
+    orderId: string,
+    userId: string,
+    status: OrderStatusChangedData['status'],
+  ): Promise<void> {
+    let event: EventEnvelope<'order.status-changed', OrderStatusChangedData>;
+    try {
+      event = OrderStatusChanged.envelope({ orderId, userId, status });
+    } catch (error) {
+      this.logger.error(
+        { reqId: getContext()?.reqId, orderId, userId, err: error },
+        'order status event invalid, not published',
+      );
+      return;
+    }
+    try {
+      await this.boundary.call(
+        'payment.publish-status',
+        { orderId, eventId: event.id },
+        () => this.publishStatus(event),
+      );
+    } catch {
+      // boundary.call has already logged the failure with its stack.
+    }
+  }
+
+  private publishStatus(
+    envelope: EventEnvelope<'order.status-changed', OrderStatusChangedData>,
+  ): Promise<void> {
+    if (this.publishChannel === undefined) {
+      throw new Error('InventoryReservedConsumer.settle ran before start');
+    }
+    return publishEvent(this.publishChannel, envelope);
+  }
+
   async onApplicationShutdown(): Promise<void> {
-    // Closing the channel first stops new deliveries. A delivery whose
-    // handler is still running has no ack yet. The broker returns it to the
-    // queue for the next consumer once the channel closes.
+    // Closing the channels first stops new deliveries and publishes. A
+    // delivery whose handler is still running has no ack yet. The broker
+    // returns it to the queue for the next consumer once the channel
+    // closes.
     if (this.channel !== undefined) {
       await this.channel.close();
+    }
+    if (this.publishChannel !== undefined) {
+      await this.publishChannel.close();
     }
     if (this.connection !== undefined) {
       await closeRabbit(this.connection);
