@@ -62,6 +62,12 @@ Requirements: Docker with Compose v2, Node.js 24.11 or later.
 
 ```bash
 cp .env.example .env
+node -e 'console.log(require("node:crypto").randomBytes(32).toString("hex"))'
+```
+
+Set `JWT_SECRET` in `.env` to the generated value before starting ShopFlow.
+
+```bash
 docker compose up -d --wait
 npm ci
 npm run build

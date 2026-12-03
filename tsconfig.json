@@ -23,6 +23,9 @@
       "node"
     ],
     "paths": {
+      "@shopflow/auth": [
+        "./libs/auth/src/index.ts"
+      ],
       "@shopflow/boundary": [
         "./libs/boundary/src/index.ts"
       ],
@@ -56,6 +59,9 @@
     },
     {
       "path": "./apps/payment-worker/tsconfig.spec.json"
+    },
+    {
+      "path": "./libs/auth/tsconfig.spec.json"
     },
     {
       "path": "./libs/boundary/tsconfig.spec.json"
