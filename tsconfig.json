@@ -61,6 +61,12 @@
       "path": "./apps/payment-worker/tsconfig.spec.json"
     },
     {
+      "path": "./apps/notification-gateway/tsconfig.app.json"
+    },
+    {
+      "path": "./apps/notification-gateway/tsconfig.spec.json"
+    },
+    {
       "path": "./libs/auth/tsconfig.spec.json"
     },
     {

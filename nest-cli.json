@@ -36,6 +36,15 @@
       "compilerOptions": {
         "tsConfigPath": "apps/payment-worker/tsconfig.app.json"
       }
+    },
+    "notification-gateway": {
+      "type": "application",
+      "root": "apps/notification-gateway",
+      "entryFile": "main",
+      "sourceRoot": "apps/notification-gateway/src",
+      "compilerOptions": {
+        "tsConfigPath": "apps/notification-gateway/tsconfig.app.json"
+      }
     }
   }
 }
