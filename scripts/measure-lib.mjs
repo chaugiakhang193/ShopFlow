@@ -19,6 +19,8 @@ export const WORKER_MAIN =
   'dist/apps/inventory-worker/apps/inventory-worker/src/main.js';
 export const PAYMENT_MAIN =
   'dist/apps/payment-worker/apps/payment-worker/src/main.js';
+export const GATEWAY_MAIN =
+  'dist/apps/notification-gateway/apps/notification-gateway/src/main.js';
 export const ORDER_QUEUE_NAME = 'inventory-worker.order-created';
 export const PAYMENT_QUEUE_NAME = 'payment-worker.inventory-reserved';
 export const CONNECTIONS = 4;
@@ -207,6 +209,21 @@ export function startPaymentWorker(extraEnv = {}) {
     ...extraEnv,
   });
   return child;
+}
+
+export async function startGateway() {
+  const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const child = startApp(GATEWAY_MAIN, {
+    NOTIFICATION_GATEWAY_PORT: String(port),
+    LOG_LEVEL: 'info',
+  });
+  await waitForLine(
+    child,
+    () => child.log,
+    `notification-gateway listening on ${url}`,
+  );
+  return { child, url };
 }
 
 // createdSkus holds only SKUs this run inserted. Cleanup deletes every

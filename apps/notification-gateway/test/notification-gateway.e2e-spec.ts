@@ -3,6 +3,7 @@ import { Test } from '@nestjs/testing';
 import { TOKEN_ISSUER } from '@shopflow/auth';
 import { createPinoLogger } from '@shopflow/common';
 import { SignJWT } from 'jose';
+import request from 'supertest';
 import { io, type Socket as ClientSocket } from 'socket.io-client';
 import { AppModule } from './../src/app.module.js';
 import { OrderStatusGateway } from './../src/notification/order-status.gateway.js';
@@ -131,5 +132,16 @@ describe('notification-gateway handshake', () => {
       expect(rooms?.has(secondId)).toBe(true);
     });
     expect(rooms?.size).toBe(2);
+  });
+
+  it('serves the demo page from GET /', async () => {
+    const res = await request(app.getHttpServer()).get('/').expect(200);
+
+    expect(res.headers['content-type']).toContain('text/html');
+    // The client bundle comes from the Socket.IO server itself.
+    expect(res.text).toContain('/socket.io/socket.io.js');
+    expect(res.text).toContain('reconnection: false');
+    // Event fields reach the page through textContent only.
+    expect(res.text).not.toContain('innerHTML');
   });
 });

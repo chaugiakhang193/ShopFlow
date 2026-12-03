@@ -25,6 +25,7 @@
     "db:migrate": "node --env-file=.env ./node_modules/typeorm/cli.js migration:run -d dist/apps/order-service/apps/order-service/src/database/data-source.js",
     "measure:orders": "node --env-file=.env scripts/measure-orders.mjs",
     "measure:workers": "node --env-file=.env scripts/measure-workers.mjs",
+    "measure:realtime": "node --env-file=.env scripts/measure-realtime.mjs",
     "token": "node --env-file=.env scripts/issue-token.mjs",
     "lint": "oxlint --type-aware apps/ libs/",
     "test": "vitest run",
