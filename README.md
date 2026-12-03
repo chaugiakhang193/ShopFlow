@@ -46,8 +46,9 @@ Early development. `order-service` boots with a health check against Postgres an
 `POST /orders` that stores the order as `PENDING` and publishes an `OrderCreated` event to RabbitMQ before
 answering `202 Accepted`. `inventory-worker` consumes the event, reserves the stock, and moves the order to
 `RESERVED` or `OUT_OF_STOCK`. `payment-worker` consumes the resulting `inventory.reserved` events, charges a
-simulated payment, and moves the order to `CONFIRMED` or `PAYMENT_FAILED` (declines return the stock). The
-notification gateway comes next, in small commits that can be checked out and run on their own.
+simulated payment, and moves the order to `CONFIRMED` or `PAYMENT_FAILED` (declines return the stock).
+`notification-gateway` consumes the status changes and pushes them over Socket.IO to a room per user, with
+REST and the socket handshake both authenticated by user JWTs.
 
 ## Lessons
 
@@ -55,6 +56,7 @@ notification gateway comes next, in small commits that can be checked out and ru
 - [Day 02 — Measuring the synchronous checkout](docs/day02/README.md)
 - [Day 03 — Moving stock reservation out of the request](docs/day03/README.md)
 - [Day 04 — Acknowledging after the work, prefetch, and a payment worker](docs/day04/README.md)
+- [Day 06 — Realtime order status with Socket.IO](docs/day06/README.md)
 
 ## Quickstart
 
@@ -93,6 +95,14 @@ In a fourth terminal:
 curl http://127.0.0.1:3010/health
 # {"status":"ok","database":"up"}
 ```
+
+In a fifth terminal:
+
+```bash
+npm run start:gateway
+```
+
+Open the demo page at http://127.0.0.1:3011 and connect with a development token to watch the user's order updates.
 
 The first `db:migrate` run creates the `orders` and `stock_items` tables and seeds the SKU `MUG-01` with
 10 units. Later runs apply nothing and exit.
