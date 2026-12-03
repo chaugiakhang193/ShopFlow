@@ -1,6 +1,7 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import type { Channel, ChannelModel } from 'amqplib';
+import { TOKEN_ISSUER } from '@shopflow/auth';
 import { createPinoLogger } from '@shopflow/common';
 import {
   closeRabbit,
@@ -9,6 +10,7 @@ import {
   readRabbitOptions,
 } from '@shopflow/messaging';
 import { randomUUID } from 'node:crypto';
+import { SignJWT } from 'jose';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
 import { AppModule } from './../src/app.module.js';
@@ -54,6 +56,7 @@ describe('POST /orders against the compose stack', () => {
   const lines: Record<string, unknown>[] = [];
 
   beforeAll(async () => {
+    process.loadEnvFile('.env');
     const sink = {
       write: (line: string) => {
         lines.push(JSON.parse(line) as Record<string, unknown>);
@@ -130,23 +133,47 @@ describe('POST /orders against the compose stack', () => {
     );
   };
 
-  const checkout = (body: object, reqId?: string) => {
+  const checkout = (body: object, reqId?: string, token?: string) => {
     const req = request(app.getHttpServer()).post('/orders');
-    return (reqId === undefined ? req : req.set('x-request-id', reqId)).send(
-      body,
-    );
+    const withId = reqId === undefined ? req : req.set('x-request-id', reqId);
+    const withAuth =
+      token === undefined
+        ? withId
+        : withId.set('Authorization', `Bearer ${token}`);
+    return withAuth.send(body);
   };
+
+  const getOrder = (id: string, token?: string) => {
+    const req = request(app.getHttpServer()).get(`/orders/${id}`);
+    return token === undefined
+      ? req
+      : req.set('Authorization', `Bearer ${token}`);
+  };
+
+  const aliceToken = () => userToken('alice');
+  const bobToken = () => userToken('bob');
+
+  // userToken signs with the same HS256 secret the app reads from .env.
+  // The ten-minute expiry keeps a test run inside the token's lifetime.
+  const userToken = (sub: string, expOffsetSeconds = 600): Promise<string> =>
+    new SignJWT({})
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuer(TOKEN_ISSUER)
+      .setSubject(sub)
+      .setExpirationTime(Math.floor(Date.now() / 1000) + expOffsetSeconds)
+      .sign(new TextEncoder().encode(process.env.JWT_SECRET ?? ''));
 
   // rawCheckout sends the body string verbatim under the JSON content
   // type. Supertest serializes an object argument, and an object literal
   // cannot carry an own __proto__ key. Payloads that abuse such keys have
   // to be handed over as the exact bytes the client would put on the
   // wire.
-  const rawCheckout = (body: string, reqId: string) =>
+  const rawCheckout = (body: string, reqId: string, token: string) =>
     request(app.getHttpServer())
       .post('/orders')
       .set('Content-Type', 'application/json')
       .set('x-request-id', reqId)
+      .set('Authorization', `Bearer ${token}`)
       .send(body);
 
   // takeQueueMessage removes one message from the worker queue. A later
@@ -197,9 +224,11 @@ describe('POST /orders against the compose stack', () => {
     const sku = nextSku();
     await createStock(sku, 10);
 
-    const res = await checkout({ sku, quantity: 2 }, 'e2e-accept-1').expect(
-      202,
-    );
+    const res = await checkout(
+      { sku, quantity: 2 },
+      'e2e-accept-1',
+      await aliceToken(),
+    ).expect(202);
 
     expect(res.body).toEqual({
       id: expect.stringMatching(UUID_PATTERN),
@@ -257,9 +286,11 @@ describe('POST /orders against the compose stack', () => {
     );
     expect(preexisting).toEqual([]);
 
-    const res = await checkout({ sku, quantity: 1 }, 'e2e-unknown-1').expect(
-      404,
-    );
+    const res = await checkout(
+      { sku, quantity: 1 },
+      'e2e-unknown-1',
+      await aliceToken(),
+    ).expect(404);
 
     expect(res.body).toMatchObject({
       statusCode: 404,
@@ -286,7 +317,7 @@ describe('POST /orders against the compose stack', () => {
     ];
 
     for (const body of invalidBodies) {
-      await checkout(body).expect(400);
+      await checkout(body, undefined, await aliceToken()).expect(400);
     }
 
     expect(await stockOf(sku)).toBe(5);
@@ -305,7 +336,9 @@ describe('POST /orders against the compose stack', () => {
 
     for (const [index, body] of pollutedBodies.entries()) {
       const reqId = `e2e-pollute-${index + 1}`;
-      const res = await rawCheckout(body, reqId).expect(400);
+      const res = await rawCheckout(body, reqId, await aliceToken()).expect(
+        400,
+      );
       expect(res.headers['x-request-id']).toBe(reqId);
       expect(res.body).toMatchObject({
         statusCode: 400,
@@ -323,6 +356,7 @@ describe('POST /orders against the compose stack', () => {
       .post('/orders')
       .set('Content-Type', 'application/json')
       .set('x-request-id', 'e2e-broken-json-1')
+      .set('Authorization', `Bearer ${await aliceToken()}`)
       .send('{"sku":"MUG-01","quantity"')
       .expect(400);
 
@@ -345,13 +379,15 @@ describe('POST /orders against the compose stack', () => {
     it('returns the stored order with its current status', async () => {
       const sku = nextSku();
       await createStock(sku, 5);
-      const res = await checkout({ sku, quantity: 1 }, 'e2e-get-1').expect(202);
+      const res = await checkout(
+        { sku, quantity: 1 },
+        'e2e-get-1',
+        await aliceToken(),
+      ).expect(202);
       const orderId = res.body.id as string;
       await takeQueueMessage();
 
-      const got = await request(app.getHttpServer())
-        .get(`/orders/${orderId}`)
-        .expect(200);
+      const got = await getOrder(orderId, await aliceToken()).expect(200);
 
       expect(got.body).toEqual({
         id: orderId,
@@ -364,22 +400,25 @@ describe('POST /orders against the compose stack', () => {
     it('finds the order when the id is written in upper case', async () => {
       const sku = nextSku();
       await createStock(sku, 5);
-      const res = await checkout({ sku, quantity: 1 }, 'e2e-get-2').expect(202);
+      const res = await checkout(
+        { sku, quantity: 1 },
+        'e2e-get-2',
+        await aliceToken(),
+      ).expect(202);
       const orderId = res.body.id as string;
       await takeQueueMessage();
 
-      const got = await request(app.getHttpServer())
-        .get(`/orders/${orderId.toUpperCase()}`)
-        .expect(200);
+      const got = await getOrder(
+        orderId.toUpperCase(),
+        await aliceToken(),
+      ).expect(200);
 
       expect(got.body).toMatchObject({ id: orderId, status: 'PENDING' });
     });
 
     it('answers 404 with ORDER_NOT_FOUND for an unknown id', async () => {
       const unknown = randomUUID();
-      const res = await request(app.getHttpServer())
-        .get(`/orders/${unknown}`)
-        .expect(404);
+      const res = await getOrder(unknown, await aliceToken()).expect(404);
 
       expect(res.body).toMatchObject({
         statusCode: 404,
@@ -388,14 +427,123 @@ describe('POST /orders against the compose stack', () => {
     });
 
     it('answers 400 with INVALID_ORDER_ID when the id is not a UUID', async () => {
-      const res = await request(app.getHttpServer())
-        .get('/orders/order-42')
-        .expect(400);
+      const res = await getOrder('order-42', await aliceToken()).expect(400);
 
       expect(res.body).toMatchObject({
         statusCode: 400,
         code: 'INVALID_ORDER_ID',
       });
+    });
+
+    it('answers 404 with ORDER_NOT_FOUND when another user reads the order', async () => {
+      const sku = nextSku();
+      await createStock(sku, 5);
+      const res = await checkout(
+        { sku, quantity: 1 },
+        'e2e-get-other',
+        await aliceToken(),
+      ).expect(202);
+      const orderId = res.body.id as string;
+      await takeQueueMessage();
+
+      const got = await getOrder(orderId, await bobToken()).expect(404);
+      expect(got.body).toMatchObject({
+        statusCode: 404,
+        code: 'ORDER_NOT_FOUND',
+      });
+      // The owner still reads it, so the 404 comes from the ownership
+      // filter and not from a broken lookup.
+      await getOrder(orderId, await aliceToken()).expect(200);
+    });
+
+    it('answers 404 for an order row seeded directly without an owner', async () => {
+      const sku = nextSku();
+      await createStock(sku, 5);
+      const seededId = randomUUID();
+      await dataSource.query(
+        'INSERT INTO orders (id, sku, quantity, status) VALUES ($1, $2, 1, $3)',
+        [seededId, sku, 'CONFIRMED'],
+      );
+
+      const got = await getOrder(seededId, await aliceToken()).expect(404);
+      expect(got.body).toMatchObject({ code: 'ORDER_NOT_FOUND' });
+    });
+
+    it('answers 404 for an order row seeded directly for another user', async () => {
+      const sku = nextSku();
+      await createStock(sku, 5);
+      const seededId = randomUUID();
+      await dataSource.query(
+        'INSERT INTO orders (id, sku, quantity, user_id, status) VALUES ($1, $2, 1, $3, $4)',
+        [seededId, sku, 'bob', 'CONFIRMED'],
+      );
+
+      const got = await getOrder(seededId, await aliceToken()).expect(404);
+      expect(got.body).toMatchObject({ code: 'ORDER_NOT_FOUND' });
+    });
+  });
+
+  describe('user token', () => {
+    it('answers 401 with MISSING_USER_TOKEN when the Authorization header is absent', async () => {
+      const sku = nextSku();
+      await createStock(sku, 5);
+
+      const res = await checkout({ sku, quantity: 1 }, 'e2e-no-auth').expect(
+        401,
+      );
+
+      expect(res.body).toMatchObject({
+        statusCode: 401,
+        code: 'MISSING_USER_TOKEN',
+      });
+      expect(await ordersOf(sku)).toEqual([]);
+      expect(await takeQueueMessage()).toBe(false);
+    });
+
+    it('answers 401 with INVALID_USER_TOKEN for a token that fails verification', async () => {
+      const res = await checkout(
+        { sku: 'MUG-01', quantity: 1 },
+        'e2e-bad-token',
+        'not-a-jwt',
+      ).expect(401);
+
+      expect(res.body).toMatchObject({
+        statusCode: 401,
+        code: 'INVALID_USER_TOKEN',
+      });
+    });
+
+    it('answers 401 for an expired token', async () => {
+      const expired = await userToken('alice', -60);
+      const res = await checkout(
+        { sku: 'MUG-01', quantity: 1 },
+        'e2e-expired-token',
+        expired,
+      ).expect(401);
+
+      expect(res.body).toMatchObject({ code: 'INVALID_USER_TOKEN' });
+    });
+
+    it('answers 401 for a GET without a token', async () => {
+      const res = await getOrder(randomUUID()).expect(401);
+      expect(res.body).toMatchObject({ code: 'MISSING_USER_TOKEN' });
+    });
+
+    it('stores the token subject as the order owner', async () => {
+      const sku = nextSku();
+      await createStock(sku, 5);
+      const res = await checkout(
+        { sku, quantity: 1 },
+        'e2e-owner',
+        await bobToken(),
+      ).expect(202);
+      await takeQueueMessage();
+
+      const rows: { user_id: string | null }[] = await dataSource.query(
+        'SELECT user_id FROM orders WHERE id = $1',
+        [res.body.id],
+      );
+      expect(rows[0]?.user_id).toBe('bob');
     });
   });
 
@@ -447,6 +595,7 @@ describe('POST /orders against the compose stack', () => {
 
       const res = await request(failingApp.getHttpServer())
         .post('/orders')
+        .set('Authorization', `Bearer ${await aliceToken()}`)
         .send({ sku, quantity: 1 })
         .expect(503);
 

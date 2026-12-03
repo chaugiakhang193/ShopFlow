@@ -11,11 +11,15 @@ import {
   Post,
   Res,
   ServiceUnavailableException,
+  UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { CreateOrderDto } from './create-order.dto.js';
+import { CurrentUser } from './current-user.decorator.js';
 import { ExactOrderBodyInterceptor } from './exact-order-body.interceptor.js';
+import type { RequestUser } from './user-token.guard.js';
+import { UserTokenGuard } from './user-token.guard.js';
 import type { AcceptedOrder, CreateOrderOutcome } from './orders.service.js';
 import { OrdersService } from './orders.service.js';
 import type { OrderRow } from './orders.repository.js';
@@ -31,14 +35,16 @@ export class OrdersController {
 
   @Post()
   @HttpCode(HttpStatus.ACCEPTED)
+  @UseGuards(UserTokenGuard)
   @UseInterceptors(ExactOrderBodyInterceptor)
   async create(
     @Body() dto: CreateOrderDto,
+    @CurrentUser() user: RequestUser,
     @Res({ passthrough: true }) res: Response,
   ): Promise<AcceptedOrder> {
     let outcome: CreateOrderOutcome;
     try {
-      outcome = await this.ordersService.create(dto);
+      outcome = await this.ordersService.create(dto, user.sub);
     } catch (error) {
       // boundary.call has already logged the failure with its stack.
       throw new InternalServerErrorException(undefined, { cause: error });
@@ -66,7 +72,11 @@ export class OrdersController {
   }
 
   @Get(':id')
-  async show(@Param('id') id: string): Promise<OrderRow> {
+  @UseGuards(UserTokenGuard)
+  async show(
+    @Param('id') id: string,
+    @CurrentUser() user: RequestUser,
+  ): Promise<OrderRow> {
     if (!UUID_PATTERN.test(id)) {
       throw new BadRequestException({
         statusCode: HttpStatus.BAD_REQUEST,
@@ -74,7 +84,7 @@ export class OrdersController {
         message: 'order id must be a UUID',
       });
     }
-    const order = await this.ordersService.find(id);
+    const order = await this.ordersService.find(id, user.sub);
     if (order === undefined) {
       throw new NotFoundException({
         statusCode: HttpStatus.NOT_FOUND,

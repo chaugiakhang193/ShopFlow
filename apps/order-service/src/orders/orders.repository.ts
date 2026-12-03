@@ -31,26 +31,33 @@ export class OrdersRepository {
     orderId: string,
     sku: string,
     quantity: number,
+    userId: string,
   ): Promise<RecordOutcome> {
     const inserted: { id: string }[] = await this.dataSource.query(
-      `INSERT INTO orders (id, sku, quantity, status)
-       SELECT $1, CAST($2 AS varchar), $3, 'PENDING'
+      `INSERT INTO orders (id, sku, quantity, user_id, status)
+       SELECT $1, CAST($2 AS varchar), $3, $4, 'PENDING'
        WHERE EXISTS (
            SELECT 1 FROM stock_items WHERE sku = CAST($2 AS varchar)
        )
        RETURNING id;`,
-      [orderId, sku, quantity],
+      [orderId, sku, quantity, userId],
     );
     return inserted.length === 1
       ? { kind: 'recorded' }
       : { kind: 'sku-not-found' };
   }
 
-  /** find returns the order row, or undefined when the id is unknown. */
-  async find(orderId: string): Promise<OrderRow | undefined> {
+  /**
+   * find returns the order row, or undefined when the id is unknown or
+   * belongs to another user. Filtering by user_id inside the query keeps
+   * a foreign order indistinguishable from a missing one, so the response
+   * is 404 either way. Rows with a NULL user_id predate ownership and no
+   * token matches them.
+   */
+  async find(orderId: string, userId: string): Promise<OrderRow | undefined> {
     const rows: OrderRow[] = await this.dataSource.query(
-      'SELECT id, sku, quantity, status FROM orders WHERE id = $1;',
-      [orderId],
+      'SELECT id, sku, quantity, status FROM orders WHERE id = $1 AND user_id = $2;',
+      [orderId, userId],
     );
     return rows[0];
   }

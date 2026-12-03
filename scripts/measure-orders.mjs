@@ -24,6 +24,7 @@ import {
   createSkuTracker,
   dbOptions,
   expectSame,
+  issueToken,
   queueDepth,
   readOrders,
   readStock,
@@ -55,9 +56,9 @@ function percentile(sorted, p) {
 // The workers can settle the last order before its 202 reaches the
 // client, and M2 may come out below lastResponseMs. The settled counts
 // are read once the payment worker has finished too.
-async function reserveBatch(db, tracker, url, amount) {
+async function reserveBatch(db, tracker, url, amount, token) {
   const warmupSku = await tracker.createSku(db, WARMUP);
-  await sendOrders(url, warmupSku, WARMUP);
+  await sendOrders(url, warmupSku, WARMUP, token);
   await waitUntilSettled(db, warmupSku, WARMUP);
 
   const sku = await tracker.createSku(db, amount);
@@ -68,7 +69,7 @@ async function reserveBatch(db, tracker, url, amount) {
   const drained = waitUntilDrained(db, sku, amount).then(() => ({
     reserveMs: Date.now() - startedAt,
   }));
-  const result = await sendOrders(url, sku, amount, startedAt);
+  const result = await sendOrders(url, sku, amount, token, startedAt);
   const { reserveMs } = await drained;
   const settled = await waitUntilSettled(db, sku, amount);
 
@@ -108,9 +109,9 @@ async function reserveBatch(db, tracker, url, amount) {
 // Every order stays PENDING and its event stays parked in the order
 // queue. The payment queue stays empty because no reservation can commit
 // while the inventory worker is down.
-async function stoppedBatch(db, tracker, url, amount) {
+async function stoppedBatch(db, tracker, url, amount, token) {
   const sku = await tracker.createSku(db, amount);
-  const result = await sendOrders(url, sku, amount);
+  const result = await sendOrders(url, sku, amount, token);
   expectSame('HTTP status counts', result.statusCounts, { 202: amount });
   expectSame(
     'connection errors and timeouts',
@@ -174,9 +175,9 @@ async function resumedBatch(db, sku, amount, workerStartedAt) {
 // An M4 batch sends more orders than units. The worker must refuse the
 // overflow as OUT_OF_STOCK without overselling, and the payment worker
 // settles only the orders that took stock.
-async function contestedBatch(db, tracker, url, amount, stock) {
+async function contestedBatch(db, tracker, url, amount, stock, token) {
   const sku = await tracker.createSku(db, stock);
-  const result = await sendOrders(url, sku, amount);
+  const result = await sendOrders(url, sku, amount, token);
   expectSame('HTTP status counts', result.statusCounts, { 202: amount });
   expectSame(
     'connection errors and timeouts',
@@ -214,6 +215,7 @@ try {
   orderService = await startOrderService();
   worker = await startWorker();
   paymentWorker = await startPaymentWorker();
+  const token = await issueToken('bench');
 
   for (let round = 1; round <= ROUNDS; round++) {
     const summary = await reserveBatch(
@@ -221,6 +223,7 @@ try {
       tracker,
       orderService.ordersUrl,
       AMOUNT,
+      token,
     );
     console.log(
       JSON.stringify({ round, connections: CONNECTIONS, ...summary }),
@@ -235,6 +238,7 @@ try {
     tracker,
     orderService.ordersUrl,
     M3_AMOUNT,
+    token,
   );
   console.log(
     JSON.stringify({ run: 'm3-stopped', connections: CONNECTIONS, ...stopped }),
@@ -253,6 +257,7 @@ try {
     orderService.ordersUrl,
     M4_AMOUNT,
     M4_STOCK,
+    token,
   );
   console.log(
     JSON.stringify({ run: 'm4', connections: CONNECTIONS, ...contested }),

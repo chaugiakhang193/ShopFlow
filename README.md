@@ -99,12 +99,18 @@ The first `db:migrate` run creates the `orders` and `stock_items` tables and see
 
 ### Placing an order
 
+Issue a development token for `alice` and use it for both requests.
+
 ```bash
+TOKEN=$(npm run --silent token -- alice)
 curl -i -X POST http://127.0.0.1:3010/orders \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -H "x-request-id: demo-1" \
   -d '{"sku":"MUG-01","quantity":2}'
-# 202 {"id":"...","sku":"MUG-01","quantity":2,"status":"PENDING"}
+# HTTP/1.1 202 Accepted
+# Location: /orders/<id>
+# {"id":"...","sku":"MUG-01","quantity":2,"status":"PENDING"}
 ```
 
 The request answers as soon as the order is stored and the `OrderCreated` event is confirmed by RabbitMQ.
@@ -115,8 +121,8 @@ The workers process the order in the background. Read the result back through th
 
 ```bash
 ORDER_ID=paste-the-id-here
-curl http://127.0.0.1:3010/orders/$ORDER_ID
-# {"id":"...","sku":"MUG-01","quantity":2,"status":"RESERVED"}
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:3010/orders/$ORDER_ID"
+# {"id":"...","sku":"MUG-01","quantity":2,"status":"CONFIRMED"}
 ```
 
 A read that lands before the workers have finished still shows `PENDING`. With both workers running,

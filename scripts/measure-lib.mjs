@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { SignJWT } from 'jose';
 import autocannon from 'autocannon';
 
 export const ORDER_MAIN =
@@ -163,6 +164,29 @@ export async function startOrderService() {
   return { child, ordersUrl: `${origin}/orders` };
 }
 
+// The subject pattern and the issuer mirror
+// libs/auth/src/verify-user-token.ts and scripts/issue-token.mjs. A plain
+// .mjs script cannot import the TypeScript source, so the files keep the
+// values in step by review.
+const TOKEN_ISSUER = 'shopflow';
+
+// issueToken signs the JWT the order routes accept. The secret comes from
+// .env through node --env-file, the same file the app reads it from.
+export async function issueToken(userId) {
+  const secret = process.env.JWT_SECRET;
+  assert(
+    secret !== undefined && Buffer.byteLength(secret, 'utf8') >= 32,
+    'JWT_SECRET must be set to at least 32 bytes',
+  );
+  return new SignJWT({})
+    .setProtectedHeader({ alg: 'HS256' })
+    .setSubject(userId)
+    .setIssuer(TOKEN_ISSUER)
+    .setIssuedAt()
+    .setExpirationTime('12h')
+    .sign(new TextEncoder().encode(secret));
+}
+
 export async function startWorker() {
   const child = startApp(WORKER_MAIN, { LOG_LEVEL: 'info' });
   await waitForLine(
@@ -214,7 +238,7 @@ export function createSkuTracker() {
 // Sends amount orders for sku and records the status code of each response.
 // Latency samples come only from 202 responses. startedAt anchors
 // lastResponseMs, the time from the batch start to the last response.
-export function sendOrders(url, sku, amount, startedAt = Date.now()) {
+export function sendOrders(url, sku, amount, token, startedAt = Date.now()) {
   const statusCounts = {};
   const latencyMs = [];
   let lastResponseAt = startedAt;
@@ -223,7 +247,10 @@ export function sendOrders(url, sku, amount, startedAt = Date.now()) {
       {
         url,
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify({ sku, quantity: 1 }),
         connections: CONNECTIONS,
         pipelining: 1,

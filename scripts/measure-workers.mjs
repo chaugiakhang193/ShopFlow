@@ -19,6 +19,7 @@ import {
   createSkuTracker,
   dbOptions,
   expectSame,
+  issueToken,
   killHard,
   queueDepth,
   readOrders,
@@ -98,13 +99,13 @@ function countChargeStarts(log) {
 // M5 runs each charge for 300 ms while the worker holds up to 10
 // deliveries. The kill lands with charges in flight, and the restarted
 // worker charges again what the killed one left unacked.
-async function killedBatch(db, tracker, url, amount, startPayment) {
+async function killedBatch(db, tracker, url, amount, token, startPayment) {
   const sku = await tracker.createSku(db, amount);
   const first = startPayment();
   let reservedAtKill = 0;
   try {
     await waitForLine(first, () => first.log, PAYMENT_READY_LINE);
-    const result = await sendOrders(url, sku, amount);
+    const result = await sendOrders(url, sku, amount, token);
     expectSame('HTTP status counts', result.statusCounts, { 202: amount });
     expectSame(
       'connection errors and timeouts',
@@ -154,9 +155,9 @@ async function killedBatch(db, tracker, url, amount, startPayment) {
 // M6 runs one round per prefetch level. The payment worker starts after
 // the queue is full. drainMs starts when the worker logs its consuming
 // line and leaves the Nest boot out of the number.
-async function prefetchRound(db, tracker, url, amount, startPayment) {
+async function prefetchRound(db, tracker, url, amount, token, startPayment) {
   const sku = await tracker.createSku(db, amount);
-  const result = await sendOrders(url, sku, amount);
+  const result = await sendOrders(url, sku, amount, token);
   expectSame('HTTP status counts', result.statusCounts, { 202: amount });
   expectSame(
     'connection errors and timeouts',
@@ -207,6 +208,7 @@ let worker;
 try {
   orderService = await startOrderService();
   worker = await startWorker();
+  const token = await issueToken('bench');
 
   // M5: kill the payment worker mid-charge and settle everything again.
   const m5 = await killedBatch(
@@ -214,6 +216,7 @@ try {
     tracker,
     orderService.ordersUrl,
     M5_AMOUNT,
+    token,
     () =>
       startPaymentWorker({
         PAYMENT_DELAY_MS: M5_DELAY_MS,
@@ -229,6 +232,7 @@ try {
       tracker,
       orderService.ordersUrl,
       M6_AMOUNT,
+      token,
       () =>
         startPaymentWorker({
           PAYMENT_DELAY_MS: M6_DELAY_MS,

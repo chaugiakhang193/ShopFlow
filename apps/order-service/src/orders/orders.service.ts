@@ -36,28 +36,36 @@ export class OrdersService {
   /**
    * create wraps the whole call in one boundary op. A failure from any
    * nested step crosses this call last, and the boundary logs it once for
-   * the request.
+   * the request. The userId argument is the token subject the guard
+   * verified, and the row stores it as the order owner.
    */
-  async create(dto: CreateOrderDto): Promise<CreateOrderOutcome> {
+  async create(
+    dto: CreateOrderDto,
+    userId: string,
+  ): Promise<CreateOrderOutcome> {
     return this.boundary.call(
       'orders.create',
-      { sku: dto.sku, quantity: dto.quantity },
-      () => this.accept(dto),
+      { sku: dto.sku, quantity: dto.quantity, userId },
+      () => this.accept(dto, userId),
     );
   }
 
-  async find(orderId: string): Promise<OrderRow | undefined> {
-    return this.boundary.call('orders.find', { orderId }, () =>
-      this.repository.find(orderId),
+  async find(orderId: string, userId: string): Promise<OrderRow | undefined> {
+    return this.boundary.call('orders.find', { orderId, userId }, () =>
+      this.repository.find(orderId, userId),
     );
   }
 
-  private async accept(dto: CreateOrderDto): Promise<CreateOrderOutcome> {
+  private async accept(
+    dto: CreateOrderDto,
+    userId: string,
+  ): Promise<CreateOrderOutcome> {
     const orderId = randomUUID();
     const recorded = await this.boundary.call(
       'orders.record',
-      { orderId, sku: dto.sku, quantity: dto.quantity },
-      () => this.repository.recordPending(orderId, dto.sku, dto.quantity),
+      { orderId, sku: dto.sku, quantity: dto.quantity, userId },
+      () =>
+        this.repository.recordPending(orderId, dto.sku, dto.quantity, userId),
     );
     if (recorded.kind === 'sku-not-found') {
       return { kind: 'sku-not-found' };
