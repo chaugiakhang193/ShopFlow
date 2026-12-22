@@ -35,20 +35,30 @@ const DEMO_PAGE = `<!doctype html>
   const eventsEl = document.getElementById('events');
 
   document.getElementById('connect').addEventListener('click', () => {
-    if (socket !== null) {
-      socket.close();
-    }
+    const previous = socket;
+    socket = null;
+    previous?.close();
+    eventsEl.replaceChildren();
     // reconnection is off on purpose: a rejected or expired token must
     // fail once and visibly, not loop against the server.
-    socket = io({ auth: { token: document.getElementById('token').value }, reconnection: false });
+    const current = io({ auth: { token: document.getElementById('token').value }, reconnection: false });
+    socket = current;
     stateEl.textContent = 'connecting';
-    socket.on('connect', () => {
+    current.on('connect', () => {
+      if (socket !== current) return;
       stateEl.textContent = 'connected';
     });
-    socket.on('connect_error', (error) => {
+    current.on('connect_error', (error) => {
+      if (socket !== current) return;
       stateEl.textContent = 'rejected: ' + error.message;
     });
-    socket.on('order.status', (payload) => {
+    current.on('disconnect', () => {
+      if (socket !== current) return;
+      socket = null;
+      stateEl.textContent = 'disconnected';
+    });
+    current.on('order.status', (payload) => {
+      if (socket !== current) return;
       const item = document.createElement('li');
       // textContent keeps every server field as text, so an order id or
       // status can never become markup on this page.
