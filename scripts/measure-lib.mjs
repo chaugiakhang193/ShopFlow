@@ -66,13 +66,35 @@ export function rabbitUrl() {
 // declare. It fails on a missing queue instead of creating one.
 export async function queueDepth(queueName) {
   const connection = await amqp.connect(rabbitUrl());
+  let failure;
+  let depth;
+  let closed = false;
+  const rememberError = (error) => {
+    failure ??= error;
+  };
+  // A failed passive declare emits a channel error as well as rejecting its RPC.
+  connection.on('error', rememberError);
+  connection.once('close', () => {
+    closed = true;
+  });
   try {
     const channel = await connection.createChannel();
+    channel.on('error', rememberError);
     const reply = await channel.checkQueue(queueName);
-    return reply.messageCount;
+    depth = reply.messageCount;
+  } catch (error) {
+    rememberError(error);
   } finally {
-    await connection.close();
+    if (!closed) {
+      try {
+        await connection.close();
+      } catch (error) {
+        rememberError(error);
+      }
+    }
   }
+  if (failure !== undefined) throw failure;
+  return depth;
 }
 
 // Port 0 lets the OS pick a free loopback port. The probe socket closes
@@ -97,7 +119,11 @@ export async function waitForLine(child, getOutput, line) {
   const deadline = Date.now() + 30000;
   while (!getOutput().includes(line)) {
     if (child.spawnError) throw child.spawnError;
-    if (child.exitCode !== null || Date.now() >= deadline) {
+    if (
+      child.exitCode !== null ||
+      child.signalCode !== null ||
+      Date.now() >= deadline
+    ) {
       throw new Error('app failed to start:\n' + getOutput().slice(-4096));
     }
     await sleep(50);
@@ -105,7 +131,12 @@ export async function waitForLine(child, getOutput, line) {
 }
 
 export async function stopApp(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (
+    child.pid === undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  )
+    return;
   const exited = once(child, 'exit');
   child.kill();
   const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
@@ -151,6 +182,15 @@ export function startApp(mainPath, env) {
   return child;
 }
 
+async function waitForStart(child, line) {
+  try {
+    await waitForLine(child, () => child.log, line);
+  } catch (error) {
+    await stopApp(child);
+    throw error;
+  }
+}
+
 export async function startOrderService() {
   const port = await freePort();
   const origin = `http://127.0.0.1:${port}`;
@@ -158,11 +198,7 @@ export async function startOrderService() {
     ORDER_SERVICE_PORT: String(port),
     LOG_LEVEL: 'info',
   });
-  await waitForLine(
-    child,
-    () => child.log,
-    `order-service listening on ${origin}`,
-  );
+  await waitForStart(child, `order-service listening on ${origin}`);
   return { child, ordersUrl: `${origin}/orders` };
 }
 
@@ -191,11 +227,7 @@ export async function issueToken(userId) {
 
 export async function startWorker() {
   const child = startApp(WORKER_MAIN, { LOG_LEVEL: 'info' });
-  await waitForLine(
-    child,
-    () => child.log,
-    'inventory-worker consuming order.created events',
-  );
+  await waitForStart(child, 'inventory-worker consuming order.created events');
   return child;
 }
 
@@ -218,11 +250,7 @@ export async function startGateway() {
     NOTIFICATION_GATEWAY_PORT: String(port),
     LOG_LEVEL: 'info',
   });
-  await waitForLine(
-    child,
-    () => child.log,
-    `notification-gateway listening on ${url}`,
-  );
+  await waitForStart(child, `notification-gateway listening on ${url}`);
   return { child, url };
 }
 
@@ -330,9 +358,10 @@ export function expectSame(label, actual, expected) {
 // expectedTotal orders exist and none is PENDING anymore, or throws when
 // the drain exceeds DRAIN_TIMEOUT_MS. The total guard keeps an early poll
 // from mistaking a not-yet-inserted batch for a finished one.
-export async function waitUntilDrained(db, sku, expectedTotal) {
+export async function waitUntilDrained(db, sku, expectedTotal, signal) {
   const deadline = Date.now() + DRAIN_TIMEOUT_MS;
   for (;;) {
+    signal?.throwIfAborted();
     const counts = await readOrders(db, sku);
     if (counts.total >= expectedTotal && counts.pending === 0) {
       return counts;
@@ -342,7 +371,7 @@ export async function waitUntilDrained(db, sku, expectedTotal) {
         `orders for ${sku} still PENDING after ${DRAIN_TIMEOUT_MS} ms: ${JSON.stringify(counts)}`,
       );
     }
-    await sleep(POLL_MS);
+    await sleep(POLL_MS, undefined, { signal });
   }
 }
 

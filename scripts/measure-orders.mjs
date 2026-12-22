@@ -66,11 +66,20 @@ async function reserveBatch(db, tracker, url, amount, token) {
   // The autocannon end callback fires on the library's sampling tick, up to
   // one second after the last response. reserveMs is stamped when the drain
   // poll resolves, before the batch waits on that callback.
-  const drained = waitUntilDrained(db, sku, amount).then(() => ({
-    reserveMs: Date.now() - startedAt,
-  }));
-  const result = await sendOrders(url, sku, amount, token, startedAt);
-  const { reserveMs } = await drained;
+  const controller = new AbortController();
+  const drained = waitUntilDrained(db, sku, amount, controller.signal).then(
+    () => ({
+      reserveMs: Date.now() - startedAt,
+    }),
+  );
+  const sent = sendOrders(url, sku, amount, token, startedAt);
+  const [result, { reserveMs }] = await Promise.all([sent, drained]).catch(
+    async (error) => {
+      controller.abort();
+      await Promise.allSettled([sent, drained]);
+      throw error;
+    },
+  );
   const settled = await waitUntilSettled(db, sku, amount);
 
   expectSame('HTTP status counts', result.statusCounts, { 202: amount });
