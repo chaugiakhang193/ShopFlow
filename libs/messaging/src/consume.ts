@@ -10,7 +10,12 @@ import type { MessagingLogger } from './rabbit.js';
 export interface ConsumeOptions {
   /** Deliveries the broker may hand this consumer before one is acked. */
   prefetch?: number;
+  exit?: (code: number) => void;
 }
+
+const DRAIN_TIMEOUT_MS = 10_000;
+
+export type StopConsumer = () => Promise<void>;
 
 /**
  * consumeEvent registers a consumer that acknowledges a delivery after
@@ -21,7 +26,9 @@ export interface ConsumeOptions {
  * message id, because boundary.call already logged the failure with its
  * stack in the message's log context. An ack or nack on a channel that
  * closed while the handler ran is skipped with a warning. The broker has
- * already returned the unacked delivery to the queue.
+ * already returned the unacked delivery to the queue. The returned stop
+ * function cancels the consumer and waits for active deliveries, up to ten
+ * seconds, before the caller closes its channels.
  */
 export async function consumeEvent<
   TEvent extends string,
@@ -35,24 +42,61 @@ export async function consumeEvent<
   ) => void | Promise<void>,
   logger: MessagingLogger,
   options: ConsumeOptions = {},
-): Promise<string> {
+): Promise<StopConsumer> {
   if (options.prefetch !== undefined) {
     await channel.prefetch(options.prefetch);
   }
+  const active = new Set<Promise<void>>();
+  let cancelled = false;
+  let stopping: Promise<void> | undefined;
+  const exit = options.exit ?? ((code: number) => process.exit(code));
   const reply = await channel.consume(
     queue,
     (message) => {
       if (message === null) {
-        // A null delivery means the consumer was cancelled (queue deleted).
+        if (!cancelled) {
+          cancelled = true;
+          logger.error({ queue }, 'rabbit consumer cancelled');
+          exit(1);
+        }
         return;
       }
-      void run(channel, message, contract, handler, logger);
+      const delivery = run(channel, message, contract, handler, logger);
+      active.add(delivery);
+      void delivery.finally(() => active.delete(delivery));
     },
     // amqplib consumes in ack mode unless noAck says otherwise. Stating it
     // keeps the ack contract of this function visible at the call site.
     { noAck: false },
   );
-  return reply.consumerTag;
+  async function drain(): Promise<void> {
+    cancelled = true;
+    try {
+      await channel.cancel(reply.consumerTag);
+    } catch (error) {
+      logger.warn({ queue, err: error }, 'rabbit consumer cancel failed');
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(active),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            logger.warn(
+              { queue, active: active.size },
+              'rabbit consumer drain timed out',
+            );
+            resolve();
+          }, DRAIN_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return () => (stopping ??= drain());
 }
 
 async function run<TEvent extends string, TSchema extends z.ZodType>(

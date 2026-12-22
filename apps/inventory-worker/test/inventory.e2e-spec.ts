@@ -10,10 +10,12 @@ import {
   INVENTORY_RESERVED_QUEUE,
   INVENTORY_RESERVED_ROUTING_KEY,
   ORDERS_EXCHANGE,
+  ORDER_CREATED_QUEUE,
   publishEvent,
   readRabbitOptions,
 } from '@shopflow/messaging';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { DataSource } from 'typeorm';
 import { AppModule } from './../src/app.module.js';
 import { OrderCreatedConsumer } from './../src/inventory/order-created.consumer.js';
@@ -57,6 +59,8 @@ describe('inventory-worker against the compose stack', () => {
   });
 
   afterAll(async () => {
+    const alreadyClosed = !dataSource.isInitialized;
+    if (alreadyClosed) await dataSource.initialize();
     await dataSource.query('DELETE FROM orders WHERE sku = ANY($1)', [
       fixtures,
     ]);
@@ -68,7 +72,8 @@ describe('inventory-worker against the compose stack', () => {
     await publisherChannel.purgeQueue(INVENTORY_RESERVED_QUEUE);
     await closeRabbit(broker);
     // The shutdown hook closes the worker's channel and connection too.
-    await app.close();
+    if (alreadyClosed) await dataSource.destroy();
+    else await app.close();
   });
 
   const createStock = async (sku: string, available: number) => {
@@ -472,5 +477,59 @@ describe('inventory-worker against the compose stack', () => {
     });
     const reply = await publisherChannel.checkQueue(sink);
     expect(reply.messageCount).toBe(0);
+  });
+  it('finishes a reservation publish and ack during app.close()', async () => {
+    const sku = nextSku();
+    await createStock(sku, 5);
+    const orderId = await createOrder(sku, 1, 'PENDING', 'alice');
+    const sink = await bindStatusAndReservedSink();
+    const consumer = app.get(OrderCreatedConsumer);
+    const publisher = consumer as unknown as {
+      publishReserved: (
+        event: Parameters<typeof publishEvent>[1],
+      ) => Promise<void>;
+    };
+    const original = publisher.publishReserved.bind(consumer);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reached = false;
+    const spy = vi
+      .spyOn(publisher, 'publishReserved')
+      .mockImplementation(async (event) => {
+        reached = true;
+        await held;
+        await original(event);
+      });
+    await publishEvent(
+      publisherChannel,
+      OrderCreated.envelope({ orderId, sku, quantity: 1 }),
+    );
+    await vi.waitFor(() => expect(reached).toBe(true));
+    expect((await takeSinkMessage(sink)).properties.type).toBe(
+      'order.status-changed',
+    );
+
+    let closed = false;
+    const shuttingDown = app.close().then(() => {
+      closed = true;
+    });
+    try {
+      await sleep(100);
+      expect(closed).toBe(false);
+    } finally {
+      release();
+      await shuttingDown;
+      spy.mockRestore();
+    }
+    const reserved = await takeSinkMessage(sink);
+    expect(JSON.parse(reserved.content.toString('utf8'))).toMatchObject({
+      event: 'inventory.reserved',
+      data: { orderId, sku, quantity: 1 },
+    });
+    expect(
+      (await publisherChannel.checkQueue(ORDER_CREATED_QUEUE)).messageCount,
+    ).toBe(0);
   });
 });

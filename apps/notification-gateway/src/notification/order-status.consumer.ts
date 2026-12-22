@@ -15,6 +15,7 @@ import {
   closeRabbit,
   connectRabbit,
   consumeEvent,
+  type StopConsumer,
   onConnectionLoss,
   ORDERS_EXCHANGE,
   readPrefetch,
@@ -35,6 +36,7 @@ import { OrderStatusGateway } from './order-status.gateway.js';
 export class OrderStatusConsumer
   implements BeforeApplicationShutdown, OnApplicationShutdown
 {
+  private stopConsumer: StopConsumer | undefined;
   private connection: ChannelModel | undefined;
   private channel: Channel | undefined;
 
@@ -71,7 +73,7 @@ export class OrderStatusConsumer
       (key) => this.config.get<string>(key),
       'NOTIFICATION_PREFETCH',
     );
-    await consumeEvent(
+    this.stopConsumer = await consumeEvent(
       this.channel,
       declared.queue,
       OrderStatusChanged,
@@ -95,16 +97,13 @@ export class OrderStatusConsumer
     this.gateway.emitOrderStatus(envelope.data, envelope.occurredAt);
   }
 
-  /**
-   * beforeApplicationShutdown runs while the sockets are still open.
-   * Closing the consume channel here stops new deliveries, and any
-   * delivery without an ack goes back to a queue that dies with the
-   * connection below. A delivery whose emit already ran has nothing left
-   * to wait for.
-   */
+  // Drain while the Socket.IO server is still open.
   async beforeApplicationShutdown(): Promise<void> {
-    if (this.channel !== undefined) {
-      await this.channel.close();
+    await this.stopConsumer?.();
+    try {
+      await this.channel?.close();
+    } catch (error) {
+      this.logger.warn({ err: error }, 'rabbit channel close failed');
     }
   }
 

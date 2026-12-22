@@ -62,6 +62,7 @@ describe('OrderCreatedConsumer notification failures', () => {
           deliver = handler;
           return { consumerTag: 'inventory' };
         }),
+        cancel: vi.fn(),
         ack: vi.fn(),
         nack: vi.fn(),
         close: vi.fn(),

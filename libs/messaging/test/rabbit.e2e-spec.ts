@@ -357,4 +357,40 @@ describe('messaging against the compose RabbitMQ', () => {
     // Consumers of later tests on this channel must not inherit the cap.
     await channel.prefetch(0);
   });
+  it('reports broker cancellation once when a queue is deleted', async () => {
+    const queue = await channel.assertQueue('', { exclusive: true });
+    const { lines, logger } = makeLogger();
+    const exit = vi.fn();
+    await consumeEvent(
+      channel,
+      queue.queue,
+      OrderCreated,
+      () => undefined,
+      logger,
+      { exit },
+    );
+    await channel.deleteQueue(queue.queue);
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledExactlyOnceWith(1));
+    expect(
+      lines.filter((line) => line.msg === 'rabbit consumer cancelled'),
+    ).toHaveLength(1);
+  });
+
+  it('does not exit when the application cancels its consumer', async () => {
+    const queue = await channel.assertQueue('', { exclusive: true });
+    const { lines, logger } = makeLogger();
+    const exit = vi.fn();
+    const stop = await consumeEvent(
+      channel,
+      queue.queue,
+      OrderCreated,
+      () => undefined,
+      logger,
+      { exit },
+    );
+    await stop();
+    expect((await channel.checkQueue(queue.queue)).consumerCount).toBe(0);
+    expect(exit).not.toHaveBeenCalled();
+    expect(lines).toHaveLength(0);
+  });
 });

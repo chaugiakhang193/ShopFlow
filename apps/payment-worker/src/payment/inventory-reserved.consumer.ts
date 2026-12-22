@@ -1,4 +1,9 @@
-import { Inject, Injectable, type OnApplicationShutdown } from '@nestjs/common';
+import {
+  Inject,
+  Injectable,
+  type BeforeApplicationShutdown,
+  type OnApplicationShutdown,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Channel, ChannelModel, ConfirmChannel } from 'amqplib';
 import { getContext, runWithContext, type Boundary } from '@shopflow/boundary';
@@ -14,6 +19,7 @@ import {
   closeRabbit,
   connectRabbit,
   consumeEvent,
+  type StopConsumer,
   INVENTORY_RESERVED_QUEUE,
   onConnectionLoss,
   publishEvent,
@@ -37,7 +43,10 @@ import {
  * the event.
  */
 @Injectable()
-export class InventoryReservedConsumer implements OnApplicationShutdown {
+export class InventoryReservedConsumer
+  implements BeforeApplicationShutdown, OnApplicationShutdown
+{
+  private stopConsumer: StopConsumer | undefined;
   private connection: ChannelModel | undefined;
   private channel: Channel | undefined;
   private publishChannel: ConfirmChannel | undefined;
@@ -67,7 +76,7 @@ export class InventoryReservedConsumer implements OnApplicationShutdown {
       (key) => this.config.get<string>(key),
       'PAYMENT_PREFETCH',
     );
-    await consumeEvent(
+    this.stopConsumer = await consumeEvent(
       this.channel,
       INVENTORY_RESERVED_QUEUE,
       InventoryReserved,
@@ -156,16 +165,18 @@ export class InventoryReservedConsumer implements OnApplicationShutdown {
     return publishEvent(this.publishChannel, envelope);
   }
 
+  async beforeApplicationShutdown(): Promise<void> {
+    await this.stopConsumer?.();
+  }
+
   async onApplicationShutdown(): Promise<void> {
-    // Closing the channels first stops new deliveries and publishes. A
-    // delivery whose handler is still running has no ack yet. The broker
-    // returns it to the queue for the next consumer once the channel
-    // closes.
-    if (this.channel !== undefined) {
-      await this.channel.close();
-    }
-    if (this.publishChannel !== undefined) {
-      await this.publishChannel.close();
+    await this.stopConsumer?.();
+    for (const channel of [this.channel, this.publishChannel]) {
+      try {
+        await channel?.close();
+      } catch (error) {
+        this.logger.warn({ err: error }, 'rabbit channel close failed');
+      }
     }
     if (this.connection !== undefined) {
       await closeRabbit(this.connection);
