@@ -1,17 +1,19 @@
 # ShopFlow
 
-A realtime order system built with NestJS, RabbitMQ, Redis, Socket.IO and Postgres, running on Docker Compose.
+A realtime order system built with NestJS, RabbitMQ, Socket.IO and Postgres. The four Node.js applications run on
+the host, and Docker Compose provides Postgres and RabbitMQ.
 
 ## What
 
 ShopFlow takes an order over REST, hands the slow work (stock reservation, payment) to background workers through
-RabbitMQ, and pushes every status change to the customer's browser over Socket.IO.
+RabbitMQ, and sends `RESERVED`, `OUT_OF_STOCK`, `CONFIRMED` and `PAYMENT_FAILED` updates over Socket.IO to the
+customer's connected clients on a best-effort basis.
 
 | Component | Role |
 |---|---|
 | `order-service` | REST API. Validates and stores the order, then publishes `OrderCreated` |
 | `inventory-worker` | Reserves stock for each order and reports the result |
-| `payment-worker` | Simulated payment provider with configurable latency and failure rate |
+| `payment-worker` | Simulated payment provider with configurable latency and forced declines |
 | `notification-gateway` | Socket.IO server. Authenticates clients and pushes order status to their room |
 
 ## Why
@@ -23,32 +25,39 @@ retries, dead letters, overselling under load, and clients that miss updates whi
 
 ## Architecture
 
+Order processing:
+
 ```
-            HTTP                         OrderCreated
-  client ----------> order-service --------------------> RabbitMQ
-    ^                     |                              |       |
-    |                     v                              v       v
-    |                 Postgres                 inventory-worker  payment-worker
-    |                                                |               |
-    |                                                v               |
-    |                                              Redis (Pro)       |
-    |                                                                |
-    |                         order status events                    |
-    |                  RabbitMQ <------------------------------------+
-    |                     |
-    |    Socket.IO        v
-    +------------- notification-gateway
+client -- HTTP --> order-service -- order.created --> RabbitMQ
+                        |                                |
+                        v                                v
+                    Postgres <------------------ inventory-worker
+                        ^                                |
+                        |                      inventory.reserved
+                        |                                v
+                        |                             RabbitMQ
+                        |                                |
+                        +------------------------ payment-worker
+```
+
+Live notifications:
+
+```
+inventory-worker -- order.status-changed --> RabbitMQ
+payment-worker ---- order.status-changed -----^  |
+                                                 v
+                                        notification-gateway
+                                                 |
+                                              Socket.IO
+                                                 v
+                                               client
 ```
 
 ## Status
 
-Early development. `order-service` boots with a health check against Postgres and an event-driven
-`POST /orders` that stores the order as `PENDING` and publishes an `OrderCreated` event to RabbitMQ before
-answering `202 Accepted`. `inventory-worker` consumes the event, reserves the stock, and moves the order to
-`RESERVED` or `OUT_OF_STOCK`. `payment-worker` consumes the resulting `inventory.reserved` events, charges a
-simulated payment, and moves the order to `CONFIRMED` or `PAYMENT_FAILED` (declines return the stock).
-`notification-gateway` consumes the status changes and pushes them over Socket.IO to a room per user, with
-REST and the socket handshake both authenticated by user JWTs.
+The free edition covers REST order creation and lookup, asynchronous reservation and simulated payment, and live
+notifications through a single gateway instance. The public `GET /health` checks Postgres. Both `/orders` routes
+and the Socket.IO handshake require user JWTs.
 
 ## Lessons
 
@@ -58,9 +67,13 @@ REST and the socket handshake both authenticated by user JWTs.
 - [Day 04 — Acknowledging after the work, prefetch, and a payment worker](docs/day04/README.md)
 - [Day 06 — Realtime order status with Socket.IO](docs/day06/README.md)
 
+Day 05 covers failure handling in the Pro edition. The synchronous checkout baseline is available at the
+[`day02-done`](https://github.com/chaugiakhang193/ShopFlow/tree/day02-done) checkpoint.
+
 ## Quickstart
 
-Requirements: Docker with Compose v2, Node.js 24.11 or later.
+Requirements: Docker with Compose v2, Node.js 24.11 or later. Run the commands in Bash or Git Bash on Windows,
+from the repository root.
 
 ```bash
 cp .env.example .env
@@ -102,17 +115,22 @@ In a fifth terminal:
 npm run start:gateway
 ```
 
-Open the demo page at http://127.0.0.1:3011 and connect with a development token to watch the user's order updates.
-
 The first `db:migrate` run creates the `orders` and `stock_items` tables and seeds the SKU `MUG-01` with
 10 units. Later runs apply nothing and exit.
 
 ### Placing an order
 
-Issue a development token for `alice` and use it for both requests.
+Issue a development token for `alice` in the terminal used for curl:
 
 ```bash
 TOKEN=$(npm run --silent token -- alice)
+printf '%s\n' "$TOKEN"
+```
+
+Open the demo page at http://127.0.0.1:3011, paste that token and connect to watch Alice's order updates.
+Use the same token in both HTTP requests.
+
+```bash
 curl -i -X POST http://127.0.0.1:3010/orders \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
@@ -135,9 +153,9 @@ curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:3010/orders/$ORDER_ID"
 # {"id":"...","sku":"MUG-01","quantity":2,"status":"CONFIRMED"}
 ```
 
-A read that lands before the workers have finished still shows `PENDING`. With both workers running,
-the same order reads back as `CONFIRMED` a moment later. Setting `PAYMENT_FAIL=true` in `.env` makes
-the simulated payment decline every charge: the order ends `PAYMENT_FAILED` and the stock returns.
+A read before the workers have finished can show `PENDING` or `RESERVED`. With both workers running,
+the same order reads back as `CONFIRMED` a moment later. Set `PAYMENT_FAIL=true` in `.env` and restart
+the payment worker to decline every charge. The order ends `PAYMENT_FAILED` and the stock returns.
 
 Ordering more than the remaining stock does not fail the request. The order is accepted, and the worker
 marks it `OUT_OF_STOCK` while the stock stays untouched. An unknown SKU answers `404 SKU_NOT_FOUND`.
@@ -145,7 +163,18 @@ Stopping the inventory worker leaves orders `PENDING` with their events parked i
 again delivers the parked events in order. Concurrent handling can finish the orders out of order.
 
 The RabbitMQ management UI is at http://127.0.0.1:15674 (user and password from `.env`).
-Stop the stack with `docker compose down`; add `-v` to drop the data volumes.
+Stop the four Node.js applications with Ctrl+C in their terminals, starting with the order service,
+then the inventory worker, payment worker and gateway. Once the applications have exited, run
+`docker compose down`. Add `-v` to drop the data volumes.
+
+## Known limits
+
+- A committed order or reservation can lose its follow-up event if the process dies before publishing it,
+  or if the matching RabbitMQ binding is removed while the applications are running.
+- A message whose handler fails is dropped without a retry. A message redelivered after the payment worker stops
+  during a charge runs that charge again.
+- Consumers validate event envelopes and trust the events in the broker to contain the correct order data.
+- Live notifications are best effort. Clients that miss updates can read the current status through `GET /orders/:id`.
 
 ## Free vs Pro
 
