@@ -12,6 +12,7 @@
   "scripts": {
     "build": "nest build --all",
     "format": "prettier --write \"apps/**/*.ts\" \"libs/**/*.ts\"",
+    "format:check": "prettier --check \"apps/**/*.ts\" \"libs/**/*.ts\"",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:debug": "nest start --debug --watch",
@@ -28,6 +29,7 @@
     "measure:realtime": "node --env-file=.env scripts/measure-realtime.mjs",
     "token": "node --env-file=.env scripts/issue-token.mjs",
     "lint": "oxlint --type-aware apps/ libs/",
+    "typecheck": "tsc -b --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:cov": "vitest run --coverage",

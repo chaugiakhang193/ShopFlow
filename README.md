@@ -1,5 +1,7 @@
 # ShopFlow
 
+[![CI](https://github.com/chaugiakhang193/ShopFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/chaugiakhang193/ShopFlow/actions/workflows/ci.yml)
+
 A realtime order system built with NestJS, RabbitMQ, Socket.IO and Postgres. The four Node.js applications run on
 the host, and Docker Compose provides Postgres and RabbitMQ.
 
@@ -166,6 +168,25 @@ The RabbitMQ management UI is at http://127.0.0.1:15674 (user and password from 
 Stop the four Node.js applications with Ctrl+C in their terminals, starting with the order service,
 then the inventory worker, payment worker and gateway. Once the applications have exited, run
 `docker compose down`. Add `-v` to drop the data volumes.
+
+## Checks
+
+```bash
+npm run format:check
+npm run lint
+npm run typecheck
+npm test
+```
+
+The end-to-end tests need Postgres and RabbitMQ from `docker compose up -d --wait`, a migrated database, and the
+four applications stopped. The tests purge the worker queues and read messages from them, and a running worker
+would take some of those messages first.
+
+```bash
+npm run test:e2e
+```
+
+GitHub Actions runs the same commands on every push to `main` and on every pull request.
 
 ## Known limits
 
