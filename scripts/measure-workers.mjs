@@ -6,14 +6,18 @@
 // M6 parks 200 reserved orders in the payment queue and times how fast a
 // payment worker with prefetch 1, 10 and 50 drains them at a fixed
 // charge delay. Each batch orders from its own BENCH- SKU in the
-// database named by .env, and every BENCH- SKU created here is deleted
-// before exit.
+// database named by .env. Every BENCH- SKU created here and its events in
+// the two queues are deleted before exit, also after a failure.
+//
+// Stop every other ShopFlow application on the same broker first. The
+// script refuses to start while either queue has a message or a consumer.
 //
 // Usage: npm run build && npm run measure:workers
 // Output: one JSON line per measured batch.
 import pg from 'pg';
 import {
   CONNECTIONS,
+  ORDER_QUEUE_NAME,
   PAYMENT_QUEUE_NAME,
   PAYMENT_READY_LINE,
   createSkuTracker,
@@ -22,8 +26,10 @@ import {
   issueToken,
   killHard,
   queueDepth,
+  queueState,
   readOrders,
   readStock,
+  removeEvents,
   sendOrders,
   startOrderService,
   startPaymentWorker,
@@ -64,22 +70,25 @@ async function waitUntilKillWindow(db, sku, expectedTotal) {
   }
 }
 
-// Polls until every order of the batch sits in RESERVED. At that point the
-// inventory worker is done and the payment queue holds every event.
+// Polls until every order of the batch sits in RESERVED and the payment
+// queue holds an event for each of them. The inventory worker publishes
+// after its transaction commits. The last events reach the queue later than
+// the last status reaches the database.
 async function waitUntilParked(db, sku, expectedTotal) {
   const deadline = Date.now() + 30000;
   for (;;) {
     const counts = await readOrders(db, sku);
-    if (
+    const reserved =
       counts.total >= expectedTotal &&
       counts.pending === 0 &&
-      counts.reserved === expectedTotal
-    ) {
+      counts.reserved === expectedTotal;
+    const depth = reserved ? await queueDepth(PAYMENT_QUEUE_NAME) : 0;
+    if (reserved && depth >= expectedTotal) {
       return counts;
     }
     if (Date.now() > deadline) {
       throw new Error(
-        `orders for ${sku} not parked after 30000 ms: ${JSON.stringify(counts)}`,
+        `orders for ${sku} not parked after 30000 ms: ${JSON.stringify({ ...counts, paymentQueueDepth: depth })}`,
       );
     }
     await sleep(10);
@@ -200,13 +209,28 @@ async function prefetchRound(db, tracker, url, amount, token, startPayment) {
   }
 }
 
+// Messages of another run would be charged and counted along with the
+// batches. Another worker would take deliveries that are then not counted.
+async function expectIdleQueues() {
+  for (const queueName of [ORDER_QUEUE_NAME, PAYMENT_QUEUE_NAME]) {
+    const { messageCount, consumerCount } = await queueState(queueName);
+    if (messageCount > 0 || consumerCount > 0) {
+      throw new Error(
+        `${queueName} has ${messageCount} messages and ${consumerCount} consumers. Let the workers finish the messages, then stop every other ShopFlow application.`,
+      );
+    }
+  }
+}
+
 const db = new pg.Client(dbOptions());
 await db.connect();
 const tracker = createSkuTracker();
 let orderService;
 let worker;
 try {
+  // The order service declares both queues when it starts.
   orderService = await startOrderService();
+  await expectIdleQueues();
   worker = await startWorker();
   const token = await issueToken('bench');
 
@@ -243,12 +267,21 @@ try {
       JSON.stringify({ run: 'm6', connections: CONNECTIONS, prefetch, ...m6 }),
     );
   }
+} catch (error) {
+  // An error in the cleanup below would replace this one.
+  console.error(error);
+  process.exitCode = 1;
 } finally {
   if (worker !== undefined) await stopApp(worker);
   if (orderService !== undefined) await stopApp(orderService.child);
   try {
-    await tracker.deleteCreatedSkus(db);
+    await removeEvents(ORDER_QUEUE_NAME, tracker.createdSkus);
+    await removeEvents(PAYMENT_QUEUE_NAME, tracker.createdSkus);
   } finally {
-    await db.end();
+    try {
+      await tracker.deleteCreatedSkus(db);
+    } finally {
+      await db.end();
+    }
   }
 }

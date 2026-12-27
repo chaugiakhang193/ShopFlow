@@ -1,6 +1,5 @@
 // Shared helpers for the measurement scripts. Connection settings come
-// from .env via node --env-file, apps boot from dist/, and the broker
-// queues are only ever read through a passive declare. BENCH- SKUs are
+// from .env via node --env-file, and apps boot from dist/. BENCH- SKUs are
 // tracked by the caller through createSkuTracker so a failed run cannot
 // leave rows behind.
 import assert from 'node:assert/strict';
@@ -61,13 +60,11 @@ export function rabbitUrl() {
   return `amqp://${encodeURIComponent(RABBITMQ_USER)}:${encodeURIComponent(RABBITMQ_PASSWORD)}@${host}:${port}`;
 }
 
-// The broker's own count of parked messages, read through a short-lived
-// connection that never consumes anything. checkQueue is a passive
-// declare. It fails on a missing queue instead of creating one.
-export async function queueDepth(queueName) {
+// Runs one task on a short-lived connection.
+async function withChannel(task) {
   const connection = await amqp.connect(rabbitUrl());
   let failure;
-  let depth;
+  let result;
   let closed = false;
   const rememberError = (error) => {
     failure ??= error;
@@ -80,8 +77,7 @@ export async function queueDepth(queueName) {
   try {
     const channel = await connection.createChannel();
     channel.on('error', rememberError);
-    const reply = await channel.checkQueue(queueName);
-    depth = reply.messageCount;
+    result = await task(channel);
   } catch (error) {
     rememberError(error);
   } finally {
@@ -94,7 +90,42 @@ export async function queueDepth(queueName) {
     }
   }
   if (failure !== undefined) throw failure;
-  return depth;
+  return result;
+}
+
+// The broker's own count of parked messages and of consumers. checkQueue is
+// a passive declare. It fails on a missing queue instead of creating one.
+export function queueState(queueName) {
+  return withChannel((channel) => channel.checkQueue(queueName));
+}
+
+export async function queueDepth(queueName) {
+  const { messageCount } = await queueState(queueName);
+  return messageCount;
+}
+
+// Deletes the events of the given SKUs from a queue. Every other message is
+// left unacked and returns to the queue when the connection closes.
+export async function removeEvents(queueName, skus) {
+  if (skus.length === 0) return;
+  await withChannel(async (channel) => {
+    // The broker returns the unacked deliveries of a stopped worker when it
+    // removes the consumer. A consumer of another application can stay.
+    const deadline = Date.now() + 5000;
+    while (
+      (await channel.checkQueue(queueName)).consumerCount > 0 &&
+      Date.now() < deadline
+    ) {
+      await sleep(50);
+    }
+    for (;;) {
+      const message = await channel.get(queueName);
+      if (message === false) return;
+      if (skus.some((sku) => message.content.includes(sku))) {
+        channel.ack(message);
+      }
+    }
+  });
 }
 
 // Port 0 lets the OS pick a free loopback port. The probe socket closes
@@ -277,7 +308,7 @@ export function createSkuTracker() {
       createdSkus,
     ]);
   };
-  return { createSku, deleteCreatedSkus };
+  return { createdSkus, createSku, deleteCreatedSkus };
 }
 
 // Sends amount orders for sku and records the status code of each response.
