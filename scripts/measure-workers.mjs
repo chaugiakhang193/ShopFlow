@@ -22,11 +22,11 @@ import {
   PAYMENT_READY_LINE,
   createSkuTracker,
   dbOptions,
+  expectIdleQueues,
   expectSame,
   issueToken,
   killHard,
   queueDepth,
-  queueState,
   readOrders,
   readStock,
   removeEvents,
@@ -206,19 +206,6 @@ async function prefetchRound(db, tracker, url, amount, token, startPayment) {
     };
   } finally {
     await stopApp(child);
-  }
-}
-
-// Messages of another run would be charged and counted along with the
-// batches. Another worker would take deliveries that are then not counted.
-async function expectIdleQueues() {
-  for (const queueName of [ORDER_QUEUE_NAME, PAYMENT_QUEUE_NAME]) {
-    const { messageCount, consumerCount } = await queueState(queueName);
-    if (messageCount > 0 || consumerCount > 0) {
-      throw new Error(
-        `${queueName} has ${messageCount} messages and ${consumerCount} consumers. Let the workers finish the messages, then stop every other ShopFlow application.`,
-      );
-    }
   }
 }
 

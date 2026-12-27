@@ -9,8 +9,13 @@
 // the slowest socket is. M10 stops the gateway, settles 20 orders, and
 // shows that a fresh client of the restarted gateway receives nothing:
 // the exclusive queue died with the old connection. Every batch orders
-// from its own BENCH- SKU, and every BENCH- SKU created here is deleted
-// before exit.
+// from its own BENCH- SKU. Every BENCH- SKU created here and its events in
+// the order and payment queues are deleted before exit, also after a
+// failure.
+//
+// Stop every other ShopFlow application on the same broker first. The
+// script refuses to start while one of these queues has a message or a
+// consumer.
 //
 // Usage: npm run build && npm run measure:realtime
 // Output: one JSON line per measured scenario; exit 1 on any missing or
@@ -20,10 +25,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import pg from 'pg';
 import { io } from 'socket.io-client';
 import {
+  ORDER_QUEUE_NAME,
+  PAYMENT_QUEUE_NAME,
   createSkuTracker,
   dbOptions,
+  expectIdleQueues,
   expectSame,
   issueToken,
+  removeEvents,
   sendOrders,
   startGateway,
   startOrderService,
@@ -129,7 +138,9 @@ let paymentWorker;
 let gateway;
 const sockets = [];
 try {
+  // The order service declares both queues when it starts.
   orderService = await startOrderService();
+  await expectIdleQueues();
   worker = await startWorker();
   paymentWorker = await startPaymentWorker();
   gateway = await startGateway();
@@ -423,6 +434,10 @@ try {
     fresh.socket.close();
     await waitClosed(fresh.socket);
   }
+} catch (error) {
+  // An error in the cleanup below would replace this one.
+  console.error(error);
+  process.exitCode = 1;
 } finally {
   for (const socket of sockets) {
     socket.close();
@@ -432,8 +447,13 @@ try {
   if (worker !== undefined) await stopApp(worker);
   if (orderService !== undefined) await stopApp(orderService.child);
   try {
-    await tracker.deleteCreatedSkus(db);
+    await removeEvents(ORDER_QUEUE_NAME, tracker.createdSkus);
+    await removeEvents(PAYMENT_QUEUE_NAME, tracker.createdSkus);
   } finally {
-    await db.end();
+    try {
+      await tracker.deleteCreatedSkus(db);
+    } finally {
+      await db.end();
+    }
   }
 }

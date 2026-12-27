@@ -104,6 +104,21 @@ export async function queueDepth(queueName) {
   return messageCount;
 }
 
+// Fails while the order or payment queue has a message or a consumer. The
+// workers of a measurement would process messages of another run along with
+// the batches. A worker of another application would take some of the
+// deliveries and settle them with its own delay and prefetch.
+export async function expectIdleQueues() {
+  for (const queueName of [ORDER_QUEUE_NAME, PAYMENT_QUEUE_NAME]) {
+    const { messageCount, consumerCount } = await queueState(queueName);
+    if (messageCount > 0 || consumerCount > 0) {
+      throw new Error(
+        `${queueName} has ${messageCount} messages and ${consumerCount} consumers. Let the workers finish the messages, then stop every other ShopFlow application.`,
+      );
+    }
+  }
+}
+
 // Deletes the events of the given SKUs from a queue. Every other message is
 // left unacked and returns to the queue when the connection closes.
 export async function removeEvents(queueName, skus) {

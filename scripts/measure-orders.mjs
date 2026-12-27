@@ -10,8 +10,12 @@
 // restart. M4 races 30 orders for 20 units and expects the overflow to
 // end OUT_OF_STOCK without overselling. The payment worker runs with
 // delay 0 and settles every reserved order as CONFIRMED. Each batch
-// orders from its own BENCH- SKU in the database named by .env, and every
-// BENCH- SKU created here is deleted before exit.
+// orders from its own BENCH- SKU in the database named by .env. Every
+// BENCH- SKU created here and its events in the two queues are deleted
+// before exit, also after a failure.
+//
+// Stop every other ShopFlow application on the same broker first. The
+// script refuses to start while either queue has a message or a consumer.
 //
 // Usage: npm run build && npm run measure:orders
 // Output: one JSON line per measured batch.
@@ -23,11 +27,13 @@ import {
   PAYMENT_QUEUE_NAME,
   createSkuTracker,
   dbOptions,
+  expectIdleQueues,
   expectSame,
   issueToken,
   queueDepth,
   readOrders,
   readStock,
+  removeEvents,
   sendOrders,
   startOrderService,
   startPaymentWorker,
@@ -221,7 +227,9 @@ let orderService;
 let worker;
 let paymentWorker;
 try {
+  // The order service declares both queues when it starts.
   orderService = await startOrderService();
+  await expectIdleQueues();
   worker = await startWorker();
   paymentWorker = await startPaymentWorker();
   const token = await issueToken('bench');
@@ -271,13 +279,22 @@ try {
   console.log(
     JSON.stringify({ run: 'm4', connections: CONNECTIONS, ...contested }),
   );
+} catch (error) {
+  // An error in the cleanup below would replace this one.
+  console.error(error);
+  process.exitCode = 1;
 } finally {
   if (paymentWorker !== undefined) await stopApp(paymentWorker);
   if (worker !== undefined) await stopApp(worker);
   if (orderService !== undefined) await stopApp(orderService.child);
   try {
-    await tracker.deleteCreatedSkus(db);
+    await removeEvents(ORDER_QUEUE_NAME, tracker.createdSkus);
+    await removeEvents(PAYMENT_QUEUE_NAME, tracker.createdSkus);
   } finally {
-    await db.end();
+    try {
+      await tracker.deleteCreatedSkus(db);
+    } finally {
+      await db.end();
+    }
   }
 }
