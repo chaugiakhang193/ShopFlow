@@ -119,8 +119,10 @@ export async function expectIdleQueues() {
   }
 }
 
-// Deletes the events of the given SKUs from a queue. Every other message is
-// left unacked and returns to the queue when the connection closes.
+// Deletes the events of the given SKUs from a queue and returns every other
+// message. When a connection closes, RabbitMQ 4.3 counts each unacked message
+// as a failed delivery and drops it from a quorum queue after more than 20 of
+// them. A nack with requeue does not count.
 export async function removeEvents(queueName, skus) {
   if (skus.length === 0) return;
   await withChannel(async (channel) => {
@@ -133,13 +135,20 @@ export async function removeEvents(queueName, skus) {
     ) {
       await sleep(50);
     }
+    const others = [];
     for (;;) {
       const message = await channel.get(queueName);
-      if (message === false) return;
+      if (message === false) break;
       if (skus.some((sku) => message.content.includes(sku))) {
         channel.ack(message);
+      } else {
+        others.push(message);
       }
     }
+    for (const message of others) channel.nack(message, false, true);
+    // A synchronous broker call gives the nacks time to reach the queue before
+    // the connection closes.
+    if (others.length > 0) await channel.checkQueue(queueName);
   });
 }
 
