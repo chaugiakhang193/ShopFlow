@@ -29,3 +29,7 @@ export {
   MIN_PREFETCH,
   readPrefetch,
 } from './prefetch.js';
+export {
+  DEFAULT_DELIVERY_LIMIT,
+  warnOnRepeatedDelivery,
+} from './delivery-limit.js';

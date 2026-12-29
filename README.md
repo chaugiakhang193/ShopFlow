@@ -220,6 +220,10 @@ GitHub Actions runs the same commands on every push to `main` and on every pull 
 - Orders are refused while RabbitMQ is down, because nothing here stores the event for later.
 - A message whose handler fails is dropped without a retry. A message redelivered after the payment worker stops
   during a charge runs that charge again.
+- RabbitMQ drops a message for good when it came back to its queue more than 20 times because the worker died or lost the
+  connection while it held the message. The order then stays `PENDING` or `RESERVED`. The worker logs a warning from the
+  tenth return on. Stop it and fix the cause before the count reaches 20. The limit is the default of quorum queues since
+  [RabbitMQ 4.0](https://www.rabbitmq.com/docs/4.3/quorum-queues#poison-message-handling).
 - Consumers validate event envelopes and trust the events in the broker to contain the correct order data.
 - Live notifications are best effort. Clients that miss updates can read the current status through `GET /orders/:id`.
 

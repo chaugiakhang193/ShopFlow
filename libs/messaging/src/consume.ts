@@ -6,6 +6,7 @@ import {
 } from '@shopflow/contracts';
 import type { z } from 'zod';
 import type { MessagingLogger } from './rabbit.js';
+import { warnOnRepeatedDelivery } from './delivery-limit.js';
 
 export interface ConsumeOptions {
   /** Deliveries the broker may hand this consumer before one is acked. */
@@ -109,6 +110,7 @@ async function run<TEvent extends string, TSchema extends z.ZodType>(
   logger: MessagingLogger,
 ): Promise<void> {
   let envelope: EventEnvelope<TEvent, z.output<TSchema>>;
+  warnOnRepeatedDelivery(message, logger);
   try {
     envelope = parseEnvelope(
       JSON.parse(message.content.toString('utf8')),
