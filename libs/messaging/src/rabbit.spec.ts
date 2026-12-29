@@ -1,6 +1,10 @@
 import type { ChannelModel } from 'amqplib';
 import { EventEmitter } from 'node:events';
-import { onConnectionLoss, type MessagingLogger } from './rabbit.js';
+import {
+  onConnectionLoss,
+  onPublisherBlocked,
+  type MessagingLogger,
+} from './rabbit.js';
 
 // amqplib reports a lost connection through the 'error' and 'close'
 // events of the ChannelModel. A bare EventEmitter stands in for it and
@@ -50,5 +54,23 @@ describe('onConnectionLoss', () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ msg: 'rabbit connection lost' });
     expect(exit).toHaveBeenCalledWith(1);
+  });
+});
+
+describe('onPublisherBlocked', () => {
+  it('logs both ends of a block and passes the state on', () => {
+    const connection = fakeConnection();
+    const { lines, logger } = makeLogger();
+    const changed = vi.fn();
+    onPublisherBlocked(connection, logger, changed);
+
+    connection.emit('blocked', 'low on memory');
+    connection.emit('unblocked');
+
+    expect(lines).toEqual([
+      { reason: 'low on memory', msg: 'rabbit blocked publishing' },
+      { msg: 'rabbit unblocked publishing' },
+    ]);
+    expect(changed.mock.calls).toEqual([[true], [false]]);
   });
 });

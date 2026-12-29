@@ -16,6 +16,8 @@ import {
 import type { Logger } from 'pino';
 import { PINO_LOGGER } from '../observability/tokens.js';
 
+const CONFIRM_TIMEOUT_MS = 5_000;
+
 /**
  * OrderEventPublisher owns the HTTP app's broker lifecycle. It publishes
  * order.created events on a confirm channel, connects again after the
@@ -77,13 +79,32 @@ export class OrderEventPublisher implements OnApplicationShutdown {
     this.channel = channel;
   }
 
+  /**
+   * publish rejects when no confirm arrives within five seconds. The first
+   * publish of a connection can run into an alarm that RabbitMQ has not
+   * reported to it, and the request would wait until the alarm ends. The
+   * broker may still deliver the event then. An order can be stored just
+   * before the block is reported. Its event is sent all the same, and
+   * RabbitMQ takes it when the alarm ends.
+   */
   async publish(
     envelope: EventEnvelope<'order.created', OrderCreatedData>,
   ): Promise<void> {
-    if (this.channel === undefined || this.state !== 'up') {
+    if (this.channel === undefined || this.state === 'down') {
       throw new Error('RabbitMQ is not available');
     }
-    await publishEvent(this.channel, envelope);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error('RabbitMQ sent no confirm in time')),
+        CONFIRM_TIMEOUT_MS,
+      );
+    });
+    try {
+      await Promise.race([publishEvent(this.channel, envelope), expired]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async onApplicationShutdown(): Promise<void> {

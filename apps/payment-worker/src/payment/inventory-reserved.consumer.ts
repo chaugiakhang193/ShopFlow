@@ -22,6 +22,7 @@ import {
   type StopConsumer,
   INVENTORY_RESERVED_QUEUE,
   onConnectionLoss,
+  onPublisherBlocked,
   publishEvent,
   readPrefetch,
   readRabbitOptions,
@@ -67,6 +68,7 @@ export class InventoryReservedConsumer
     onConnectionLoss(this.connection, this.logger, (code) =>
       process.exit(code),
     );
+    onPublisherBlocked(this.connection, this.logger);
     this.channel = await this.connection.createChannel();
     await assertTopology(this.channel);
     // Status publishes run on their own confirm channel, the same split

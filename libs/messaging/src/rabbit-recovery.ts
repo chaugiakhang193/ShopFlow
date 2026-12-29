@@ -4,7 +4,7 @@ import {
   type RecoveringChannelModel,
 } from 'amqplib';
 import { rabbitUrl, type RabbitOptions } from './rabbit-options.js';
-import type { MessagingLogger } from './rabbit.js';
+import { onPublisherBlocked, type MessagingLogger } from './rabbit.js';
 
 const FIRST_RETRY_DELAY_MS = 500;
 const MAX_RETRY_DELAY_MS = 10_000;
@@ -12,7 +12,12 @@ const CONNECT_TIMEOUT_MS = 5_000;
 const FIRST_ATTEMPT_WAIT_MS = 10_000;
 const HEARTBEAT_SECONDS = 10;
 
-export type BrokerState = 'up' | 'down';
+/**
+ * 'blocked' means that RabbitMQ is reachable and takes no messages. It
+ * tells a connection at the first publish after the alarm started. The
+ * state stays 'up' until then.
+ */
+export type BrokerState = 'up' | 'down' | 'blocked';
 
 export interface RecoveryHandlers {
   /**
@@ -64,6 +69,9 @@ export async function connectRabbitWithRecovery(
   });
   connection.on('connect-failed', (error) => {
     logger.warn({ err: error }, 'rabbit connect failed, retrying');
+  });
+  onPublisherBlocked(connection, logger, (blocked) => {
+    handlers.changed(blocked ? 'blocked' : 'up');
   });
   // An 'error' event without a listener would end the process. The
   // 'disconnect' that follows carries the same error.

@@ -203,6 +203,21 @@ describe('order-service without its broker', () => {
     await placeOrder();
   });
 
+  it('answers when the broker does not confirm in time', async () => {
+    proxy.stall();
+    const unconfirmed = await checkout().expect(503);
+    const { orderId } = unconfirmed.body as { orderId: string };
+    expect(unconfirmed.body).toMatchObject({
+      code: 'ORDER_EVENT_NOT_PUBLISHED',
+    });
+    await readOrder(orderId).expect(200);
+
+    await proxy.cut();
+    await proxy.restore();
+    await waitForBroker();
+    await placeOrder();
+  }, 20_000);
+
   it('shuts down while it waits for the next attempt', async () => {
     const second = await createApp();
     await proxy.cut();

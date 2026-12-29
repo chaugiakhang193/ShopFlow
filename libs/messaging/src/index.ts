@@ -1,4 +1,9 @@
-export { connectRabbit, closeRabbit, onConnectionLoss } from './rabbit.js';
+export {
+  connectRabbit,
+  closeRabbit,
+  onConnectionLoss,
+  onPublisherBlocked,
+} from './rabbit.js';
 export type { MessagingLogger } from './rabbit.js';
 export { connectRabbitWithRecovery } from './rabbit-recovery.js';
 export type { BrokerState, RecoveryHandlers } from './rabbit-recovery.js';

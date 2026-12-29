@@ -1,4 +1,5 @@
 import { connect, type ChannelModel } from 'amqplib';
+import type { EventEmitter } from 'node:events';
 import { rabbitUrl, type RabbitOptions } from './rabbit-options.js';
 
 /**
@@ -49,4 +50,27 @@ export function onConnectionLoss(
   };
   connection.on('error', (error) => lost(error));
   connection.on('close', (error?: Error) => lost(error));
+}
+
+/**
+ * onPublisherBlocked logs when RabbitMQ stops reading from this connection
+ * and when it reads again. RabbitMQ does that to connections that publish
+ * while its node is low on memory or disk space. A publish waits for its
+ * confirm the whole time. changed receives true at the start of the block
+ * and false at its end. A connection that breaks while it is blocked
+ * reports no end.
+ */
+export function onPublisherBlocked(
+  connection: EventEmitter,
+  logger: MessagingLogger,
+  changed?: (blocked: boolean) => void,
+): void {
+  connection.on('blocked', (reason: string) => {
+    logger.warn({ reason }, 'rabbit blocked publishing');
+    changed?.(true);
+  });
+  connection.on('unblocked', () => {
+    logger.warn({}, 'rabbit unblocked publishing');
+    changed?.(false);
+  });
 }

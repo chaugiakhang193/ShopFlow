@@ -164,21 +164,26 @@ marks it `OUT_OF_STOCK` while the stock stays untouched. An unknown SKU answers 
 Stopping the inventory worker leaves orders `PENDING` with their events parked in the queue. Starting it
 again delivers the parked events in order. Concurrent handling can finish the orders out of order.
 
-### When RabbitMQ is down
+### When RabbitMQ is down or blocks publishers
 
 `order-service` keeps running without its broker, also when it starts first. It tries to connect again until it
 succeeds, with at most ten seconds between two attempts, and declares the exchange and the queues on every new
 connection. Until then:
 
-| Request | Answer |
+| Request | Answer without a broker |
 |---|---|
 | `GET /orders/:id` | Works as usual |
 | `POST /orders` | `503 BROKER_UNAVAILABLE`. Nothing is stored, and the client can send the order again |
 | `GET /health` | `200` with `"status":"degraded"` and `"broker":"down"`. Only a Postgres failure answers `503` |
 
-An order whose event was on its way when the connection broke answers `503 ORDER_EVENT_NOT_PUBLISHED` with its
-`orderId`. That order is stored, and RabbitMQ may or may not have taken the event. Read the order before sending it again.
-An order that stays `PENDING` while the workers run has lost its event.
+RabbitMQ blocks publishers while its node is low on memory or disk space. `order-service` then refuses orders in the
+same way, and `GET /health` reports `"broker":"blocked"`. The order service and the workers log
+`rabbit blocked publishing` and `rabbit unblocked publishing`. RabbitMQ tells a connection about the block only when
+it publishes. The first order after the block started can wait up to five seconds for its confirm.
+
+An order whose event was on its way when the connection broke, or that got no confirm in time, answers
+`503 ORDER_EVENT_NOT_PUBLISHED` with its `orderId`. That order is stored, and RabbitMQ may or may not have taken the
+event. Read the order before sending it again. An order that stays `PENDING` while the workers run has lost its event.
 
 The workers and the gateway exit with status 1 when they lose the broker, and have to be started again. Without it a
 worker has nothing to do, and RabbitMQ gives the deliveries it held to the next run. A gateway that kept its sockets open

@@ -24,6 +24,7 @@ import {
   type StopConsumer,
   ORDER_CREATED_QUEUE,
   onConnectionLoss,
+  onPublisherBlocked,
   publishEvent,
   readPrefetch,
   readRabbitOptions,
@@ -65,6 +66,7 @@ export class OrderCreatedConsumer
     onConnectionLoss(this.connection, this.logger, (code) =>
       process.exit(code),
     );
+    onPublisherBlocked(this.connection, this.logger);
     this.channel = await this.connection.createChannel();
     this.publishChannel = await this.connection.createConfirmChannel();
     // A closed status channel must leave the payment event publisher usable.
