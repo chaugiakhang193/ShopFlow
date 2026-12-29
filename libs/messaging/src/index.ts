@@ -1,5 +1,7 @@
 export { connectRabbit, closeRabbit, onConnectionLoss } from './rabbit.js';
 export type { MessagingLogger } from './rabbit.js';
+export { connectRabbitWithRecovery } from './rabbit-recovery.js';
+export type { BrokerState, RecoveryHandlers } from './rabbit-recovery.js';
 export { readRabbitOptions, rabbitUrl } from './rabbit-options.js';
 export type { RabbitOptions } from './rabbit-options.js';
 export {

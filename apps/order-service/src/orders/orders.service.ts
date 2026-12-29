@@ -22,6 +22,7 @@ export interface AcceptedOrder {
  */
 export type CreateOrderOutcome =
   | { kind: 'accepted'; order: AcceptedOrder }
+  | { kind: 'broker-unavailable' }
   | { kind: 'sku-not-found' }
   | { kind: 'publish-failed'; orderId: string };
 
@@ -60,6 +61,12 @@ export class OrdersService {
     dto: CreateOrderDto,
     userId: string,
   ): Promise<CreateOrderOutcome> {
+    // The event of an order stored now would be lost, and the order would
+    // stay PENDING. Without a row the client can safely send it again.
+    if (this.publisher.brokerState !== 'up') {
+      return { kind: 'broker-unavailable' };
+    }
+
     const orderId = randomUUID();
     const recorded = await this.boundary.call(
       'orders.record',

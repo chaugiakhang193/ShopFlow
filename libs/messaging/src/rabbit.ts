@@ -29,10 +29,9 @@ export async function closeRabbit(connection: ChannelModel): Promise<void> {
 
 /**
  * onConnectionLoss logs the first error or abnormal close of a connection
- * exactly once and hands the outcome to exit. A process that stays up
- * with a dead broker answers every request with failures, and exiting is
- * the honest answer to that. The supervisor restarts the app when the
- * broker returns.
+ * exactly once and hands the outcome to exit. The workers and the gateway
+ * have nothing to do without a broker. The supervisor restarts them when
+ * the broker returns.
  */
 export function onConnectionLoss(
   connection: ChannelModel,

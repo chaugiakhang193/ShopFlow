@@ -25,5 +25,7 @@ import { UserTokenGuard } from './user-token.guard.js';
         readJwtOptions((key) => config.getOrThrow<string>(key)),
     },
   ],
+  // The health check reports the state of the broker connection.
+  exports: [OrderEventPublisher],
 })
 export class OrdersModule {}

@@ -1,9 +1,11 @@
 import { ServiceUnavailableException } from '@nestjs/common';
 import { createBoundary, type BoundaryLogger } from '@shopflow/boundary';
+import type { BrokerState } from '@shopflow/messaging';
 import { DataSource } from 'typeorm';
+import type { OrderEventPublisher } from '../orders/order-event-publisher.js';
 import { HealthController } from './health.controller.js';
 
-function setup(query: () => Promise<unknown>) {
+function setup(query: () => Promise<unknown>, brokerState: BrokerState = 'up') {
   const errors: object[] = [];
   const logger: BoundaryLogger = {
     debug: () => {},
@@ -14,6 +16,7 @@ function setup(query: () => Promise<unknown>) {
   const dataSource = { query } as unknown as DataSource;
   const controller = new HealthController(
     dataSource,
+    { brokerState } as OrderEventPublisher,
     createBoundary({ logger }),
   );
   return { controller, errors };
@@ -28,8 +31,19 @@ describe('HealthController', () => {
     await expect(controller.check()).resolves.toEqual({
       status: 'ok',
       database: 'up',
+      broker: 'up',
     });
     expect(errors).toHaveLength(0);
+  });
+
+  it('reports degraded without failing when only the broker is down', async () => {
+    const { controller } = setup(() => Promise.resolve([]), 'down');
+
+    await expect(controller.check()).resolves.toEqual({
+      status: 'degraded',
+      database: 'up',
+      broker: 'down',
+    });
   });
 
   it('answers 503 and logs the failure once when the query fails', async () => {

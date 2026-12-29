@@ -52,6 +52,13 @@ export class OrdersController {
     // Business answers become HTTP exceptions here, after the service call,
     // so nothing in the catch block above swallows them.
     switch (outcome.kind) {
+      case 'broker-unavailable':
+        throw new ServiceUnavailableException({
+          statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+          code: 'BROKER_UNAVAILABLE',
+          message:
+            'orders cannot be accepted while RabbitMQ is unavailable, and this one was not stored',
+        });
       case 'sku-not-found':
         throw new NotFoundException({
           statusCode: HttpStatus.NOT_FOUND,
@@ -62,7 +69,9 @@ export class OrdersController {
         throw new ServiceUnavailableException({
           statusCode: HttpStatus.SERVICE_UNAVAILABLE,
           code: 'ORDER_EVENT_NOT_PUBLISHED',
-          message: `the order.created event for order ${outcome.orderId} was not published`,
+          // A connection can break after the broker took the event and
+          // before its confirm arrived.
+          message: `RabbitMQ did not confirm the event of order ${outcome.orderId}, read the order before sending it again`,
           orderId: outcome.orderId,
         });
       case 'accepted':

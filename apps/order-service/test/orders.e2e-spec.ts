@@ -38,6 +38,7 @@ const isUniqueViolation = (error: unknown): boolean =>
  * purpose.
  */
 class DeadPublisher {
+  readonly brokerState = 'up';
   async start(): Promise<void> {}
   async onApplicationShutdown(): Promise<void> {}
   async publish(): Promise<void> {

@@ -19,12 +19,12 @@ async function bootstrap(): Promise<void> {
   configureHttp(app);
 
   try {
-    // The topology is declared before the first request. A publish into
-    // an exchange with no bound queue would be dropped as unroutable.
+    // The first connection attempt ends before the first request. A broker
+    // that is down does not stop the boot, and the retries go on.
     await app.get(OrderEventPublisher).start();
   } catch (error) {
-    // Without a broker the service cannot accept orders. A failed boot
-    // exits non-zero, and the supervisor decides when to retry.
+    // A missing or invalid RabbitMQ setting does not fix itself. A failed
+    // boot exits non-zero.
     app.get(PinoNestLogger).error(error, 'order-service boot failed');
     await app.close();
     process.exit(1);

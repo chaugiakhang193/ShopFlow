@@ -5,11 +5,12 @@ import request from 'supertest';
 import { AppModule } from './../src/app.module.js';
 import { configureHttp } from './../src/http/configure-http.js';
 import { PINO_LOGGER } from './../src/observability/tokens.js';
+import { OrderEventPublisher } from './../src/orders/order-event-publisher.js';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-describe('GET /health against the compose Postgres', () => {
+describe('GET /health against the compose stack', () => {
   let app: NestExpressApplication;
   const lines: Record<string, unknown>[] = [];
 
@@ -31,6 +32,7 @@ describe('GET /health against the compose Postgres', () => {
     });
     configureHttp(app);
     await app.init();
+    await app.get(OrderEventPublisher).start();
   });
 
   afterAll(async () => {
@@ -41,10 +43,10 @@ describe('GET /health against the compose Postgres', () => {
     lines.length = 0;
   });
 
-  it('returns 200 with the database up', () => {
+  it('returns 200 with the database and the broker up', () => {
     return request(app.getHttpServer())
       .get('/health')
-      .expect(200, { status: 'ok', database: 'up' });
+      .expect(200, { status: 'ok', database: 'up', broker: 'up' });
   });
 
   it('tags every line of the request with a valid x-request-id', async () => {
