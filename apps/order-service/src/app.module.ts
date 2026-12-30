@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { readPostgresOptions } from '@shopflow/common';
+import { postgresModuleOptions } from '@shopflow/common';
 import { HealthController } from './health/health.controller.js';
 import { ObservabilityModule } from './observability/observability.module.js';
 import { OrdersModule } from './orders/orders.module.js';
@@ -12,8 +12,7 @@ import { OrdersModule } from './orders/orders.module.js';
     ObservabilityModule,
     TypeOrmModule.forRootAsync({
       inject: [ConfigService],
-      useFactory: (config: ConfigService) =>
-        readPostgresOptions((key) => config.getOrThrow<string>(key)),
+      useFactory: postgresModuleOptions,
     }),
     OrdersModule,
   ],

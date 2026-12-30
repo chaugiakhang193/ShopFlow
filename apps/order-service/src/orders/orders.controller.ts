@@ -93,7 +93,13 @@ export class OrdersController {
         message: 'order id must be a UUID',
       });
     }
-    const order = await this.ordersService.find(id, user.sub);
+    let order: OrderRow | undefined;
+    try {
+      order = await this.ordersService.find(id, user.sub);
+    } catch (error) {
+      // boundary.call has already logged the failure with its stack.
+      throw new InternalServerErrorException(undefined, { cause: error });
+    }
     if (order === undefined) {
       throw new NotFoundException({
         statusCode: HttpStatus.NOT_FOUND,

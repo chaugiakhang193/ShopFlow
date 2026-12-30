@@ -2,18 +2,16 @@ import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { PinoNestLogger } from '@shopflow/common';
+import { createStartupLogger } from '@shopflow/common';
 import { AppModule } from './app.module.js';
 import { OrderStatusConsumer } from './notification/order-status.consumer.js';
 
 async function bootstrap(): Promise<void> {
-  // bufferLogs holds the lines Nest writes while the module graph is built
-  // and replays them through pino once useLogger runs.
+  const logger = await createStartupLogger('notification-gateway');
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
-    bufferLogs: true,
+    logger,
     bodyParser: false,
   });
-  app.useLogger(app.get(PinoNestLogger));
   app.enableShutdownHooks();
   try {
     // init attaches the Socket.IO server; the consumer starts against it.
@@ -22,7 +20,7 @@ async function bootstrap(): Promise<void> {
     await app.init();
     await app.get(OrderStatusConsumer).start();
   } catch (error) {
-    app.get(PinoNestLogger).error(error, 'notification-gateway boot failed');
+    logger.error(error, 'notification-gateway boot failed');
     await app.close();
     process.exit(1);
   }

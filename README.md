@@ -164,6 +164,12 @@ marks it `OUT_OF_STOCK` while the stock stays untouched. An unknown SKU answers 
 Stopping the inventory worker leaves orders `PENDING` with their events parked in the queue. Starting it
 again delivers the parked events in order. Concurrent handling can finish the orders out of order.
 
+### When Postgres refuses the connection at the start
+
+The order service and both workers log `connecting to Postgres at <host>:<port>` before they connect. Every failed
+attempt logs its reason, such as a refused connection or a wrong password. After ten attempts, about half a minute, the
+application exits with status 1 and has to be started again.
+
 ### When RabbitMQ is down or blocks publishers
 
 `order-service` keeps running without its broker, also when it starts first. It tries to connect again until it

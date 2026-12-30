@@ -1,7 +1,7 @@
 import { Global, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createBoundary, type Boundary } from '@shopflow/boundary';
-import { createPinoLogger, PinoNestLogger } from '@shopflow/common';
+import { createPinoLogger } from '@shopflow/common';
 import type { Logger } from 'pino';
 import { BOUNDARY, PINO_LOGGER } from './tokens.js';
 
@@ -9,8 +9,8 @@ const DEFAULT_LOG_LEVEL = 'info';
 const SERVICE_NAME = 'notification-gateway';
 
 /**
- * ObservabilityModule owns the gateway's single pino logger and the
- * boundary built on it. It is global so any provider can inject BOUNDARY.
+ * ObservabilityModule provides the pino logger of the gateway's own code and
+ * the boundary built on it. It is global so any provider can inject BOUNDARY.
  */
 @Global()
 @Module({
@@ -29,12 +29,7 @@ const SERVICE_NAME = 'notification-gateway';
       inject: [PINO_LOGGER],
       useFactory: (logger: Logger): Boundary => createBoundary({ logger }),
     },
-    {
-      provide: PinoNestLogger,
-      inject: [PINO_LOGGER],
-      useFactory: (logger: Logger) => new PinoNestLogger(logger),
-    },
   ],
-  exports: [PINO_LOGGER, BOUNDARY, PinoNestLogger],
+  exports: [PINO_LOGGER, BOUNDARY],
 })
 export class ObservabilityModule {}

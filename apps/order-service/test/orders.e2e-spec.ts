@@ -2,7 +2,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import type { Channel, ChannelModel } from 'amqplib';
 import { TOKEN_ISSUER } from '@shopflow/auth';
-import { createPinoLogger } from '@shopflow/common';
+import { createPinoLogger, PinoNestLogger } from '@shopflow/common';
 import {
   closeRabbit,
   connectRabbit,
@@ -16,6 +16,7 @@ import { DataSource } from 'typeorm';
 import { AppModule } from './../src/app.module.js';
 import { configureHttp } from './../src/http/configure-http.js';
 import { OrderEventPublisher } from './../src/orders/order-event-publisher.js';
+import { OrdersRepository } from './../src/orders/orders.repository.js';
 import { PINO_LOGGER } from './../src/observability/tokens.js';
 
 const UUID_PATTERN =
@@ -63,17 +64,21 @@ describe('POST /orders against the compose stack', () => {
         lines.push(JSON.parse(line) as Record<string, unknown>);
       },
     };
+    const logger = createPinoLogger('order-service', 'debug', sink);
     // The real publisher publishes into the compose RabbitMQ. The queue
     // reader below fetches what each POST left there.
     app = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(PINO_LOGGER)
-      .useValue(createPinoLogger('order-service', 'debug', sink))
+      .useValue(logger)
       .compile()
       .then((moduleFixture) =>
         moduleFixture.createNestApplication<NestExpressApplication>({
           bodyParser: false,
         }),
       );
+    // The lines Nest writes itself, such as an unhandled exception, land in
+    // the same sink as the lines of the app.
+    app.useLogger(new PinoNestLogger(logger));
     configureHttp(app);
     await app.init();
     dataSource = app.get(DataSource);
@@ -376,7 +381,75 @@ describe('POST /orders against the compose stack', () => {
     expect(await takeQueueMessage()).toBe(false);
   });
 
+  it.each([
+    {
+      reason: 'a body over the size limit',
+      status: 413,
+      headers: { 'Content-Type': 'application/json' },
+      body: 'x'.repeat(200_000),
+    },
+    {
+      reason: 'an unknown charset',
+      status: 415,
+      headers: { 'Content-Type': 'application/json; charset=foo' },
+      body: '{}',
+    },
+    {
+      reason: 'a body that is not gzip',
+      status: 400,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Encoding': 'gzip',
+      },
+      body: 'not gzip',
+    },
+  ])(
+    'answers $status to $reason without an error line',
+    async ({ status, headers, body }) => {
+      const reqId = `e2e-parser-${randomUUID()}`;
+      await request(app.getHttpServer())
+        .post('/orders')
+        .set(headers)
+        .set('x-request-id', reqId)
+        .send(body)
+        .expect(status);
+
+      await vi.waitFor(() =>
+        expect(own(reqId).at(-1)?.msg).toBe('request completed'),
+      );
+      expect(own(reqId).map((line) => line.msg)).toEqual([
+        'request started',
+        'request completed',
+      ]);
+      expect(own(reqId).at(-1)).toMatchObject({ level: 30, status });
+    },
+  );
+
   describe('GET /orders/:id', () => {
+    it('answers 500 and logs the failure once when the query fails', async () => {
+      const reqId = `e2e-find-${randomUUID()}`;
+      const find = vi
+        .spyOn(app.get(OrdersRepository), 'find')
+        .mockRejectedValueOnce(new Error('connection lost'));
+      try {
+        await getOrder(randomUUID(), await aliceToken())
+          .set('x-request-id', reqId)
+          .expect(500);
+      } finally {
+        find.mockRestore();
+      }
+
+      await vi.waitFor(() =>
+        expect(own(reqId).at(-1)?.msg).toBe('request completed'),
+      );
+      const errors = own(reqId).filter((line) => line.level === 50);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({
+        op: 'orders.find',
+        err: { stack: expect.stringContaining('connection lost') },
+      });
+    });
+
     it('returns the stored order with its current status', async () => {
       const sku = nextSku();
       await createStock(sku, 5);
