@@ -1,4 +1,4 @@
-import { connect, type ChannelModel } from 'amqplib';
+import { connect, type Channel, type ChannelModel } from 'amqplib';
 import type { EventEmitter } from 'node:events';
 import { rabbitUrl, type RabbitOptions } from './rabbit-options.js';
 
@@ -23,6 +23,41 @@ export async function connectRabbit(
 // 'close' event then does not count as a connection loss.
 const closing = new WeakSet<ChannelModel>();
 
+// blocked holds the connections that RabbitMQ blocks at the moment.
+const blocked = new WeakSet<EventEmitter>();
+
+/**
+ * closeChannels closes the channels one after the other and waits for each
+ * answer. The last acks of a channel have reached RabbitMQ then. RabbitMQ
+ * answers no request on a connection that it blocks. The wait ends when a
+ * block starts, and the channels that are left close with the connection.
+ * The connection has to be known to onPublisherBlocked.
+ */
+export async function closeChannels(
+  connection: ChannelModel,
+  channels: (Channel | undefined)[],
+  logger: MessagingLogger,
+): Promise<void> {
+  const blockStarted = new Promise<void>((resolve) => {
+    connection.once('blocked', () => resolve());
+  });
+  for (const channel of channels) {
+    if (blocked.has(connection)) {
+      return;
+    }
+    try {
+      await Promise.race([channel?.close(), blockStarted]);
+    } catch (error) {
+      logger.warn({ err: error }, 'rabbit channel close failed');
+    }
+  }
+}
+
+/**
+ * closeRabbit closes a connection on purpose. amqplib 2.2 waits for the
+ * answer of the broker, except on a blocked connection. RabbitMQ would not
+ * answer there before the block ends.
+ */
 export async function closeRabbit(connection: ChannelModel): Promise<void> {
   closing.add(connection);
   await connection.close();
@@ -66,11 +101,16 @@ export function onPublisherBlocked(
   changed?: (blocked: boolean) => void,
 ): void {
   connection.on('blocked', (reason: string) => {
+    blocked.add(connection);
     logger.warn({ reason }, 'rabbit blocked publishing');
     changed?.(true);
   });
   connection.on('unblocked', () => {
+    blocked.delete(connection);
     logger.warn({}, 'rabbit unblocked publishing');
     changed?.(false);
   });
+  // A connection with recovery stays the same object after it broke, and
+  // its next connection starts without a block.
+  connection.on('disconnect', () => blocked.delete(connection));
 }

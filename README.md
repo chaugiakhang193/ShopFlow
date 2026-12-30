@@ -181,6 +181,11 @@ same way, and `GET /health` reports `"broker":"blocked"`. The order service and 
 `rabbit blocked publishing` and `rabbit unblocked publishing`. RabbitMQ tells a connection about the block only when
 it publishes. The first order after the block started can wait up to five seconds for its confirm.
 
+A worker that is stopped while RabbitMQ blocks it waits up to ten seconds for the block to end, and then exits. RabbitMQ
+gives the deliveries that were still waiting for a confirm to the next run, at the latest when the block ends. If the
+block goes on after the exit, RabbitMQ can also give back deliveries that the worker had finished, because it has not
+read their acks.
+
 An order whose event was on its way when the connection broke, or that got no confirm in time, answers
 `503 ORDER_EVENT_NOT_PUBLISHED` with its `orderId`. That order is stored, and RabbitMQ may or may not have taken the
 event. Read the order before sending it again. An order that stays `PENDING` while the workers run has lost its event.
@@ -215,11 +220,12 @@ GitHub Actions runs the same commands on every push to `main` and on every pull 
 
 ## Known limits
 
-- A committed order or reservation can lose its follow-up event if the process dies before publishing it,
-  or if the matching RabbitMQ binding is removed while the applications are running.
+- A committed order or reservation can lose its follow-up event if the process dies before publishing it, if the
+  inventory worker is stopped while RabbitMQ blocks it, or if the matching RabbitMQ binding is removed while the
+  applications are running. The order then stays `PENDING` or `RESERVED`.
 - Orders are refused while RabbitMQ is down, because nothing here stores the event for later.
 - A message whose handler fails is dropped without a retry. A message redelivered after the payment worker stops
-  during a charge runs that charge again.
+  during a charge, or while RabbitMQ blocks it, runs that charge again.
 - RabbitMQ drops a message for good when it came back to its queue more than 20 times because the worker died or lost the
   connection while it held the message. The order then stays `PENDING` or `RESERVED`. The worker logs a warning from the
   tenth return on. Stop it and fix the cause before the count reaches 20. The limit is the default of quorum queues since

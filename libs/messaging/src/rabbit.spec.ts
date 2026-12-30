@@ -1,6 +1,7 @@
-import type { ChannelModel } from 'amqplib';
+import type { Channel, ChannelModel } from 'amqplib';
 import { EventEmitter } from 'node:events';
 import {
+  closeChannels,
   onConnectionLoss,
   onPublisherBlocked,
   type MessagingLogger,
@@ -73,4 +74,64 @@ describe('onPublisherBlocked', () => {
     ]);
     expect(changed.mock.calls).toEqual([[true], [false]]);
   });
+});
+
+describe('closeChannels', () => {
+  function setUp() {
+    const connection = fakeConnection();
+    const { lines, logger } = makeLogger();
+    onPublisherBlocked(connection, logger);
+    const first = { close: vi.fn(async () => undefined) };
+    const second = { close: vi.fn(async () => undefined) };
+    const channels = [first, second] as unknown as Channel[];
+    const close = () => closeChannels(connection, channels, logger);
+    return { connection, lines, first, second, close };
+  }
+
+  it('goes on after a channel that fails to close', async () => {
+    const { lines, first, second, close } = setUp();
+    const error = new Error('Channel closed');
+    first.close.mockRejectedValue(error);
+
+    await close();
+
+    expect(second.close).toHaveBeenCalledTimes(1);
+    expect(lines).toEqual([{ err: error, msg: 'rabbit channel close failed' }]);
+  });
+
+  it('closes no channel during a block', async () => {
+    const { connection, first, second, close } = setUp();
+    connection.emit('blocked', 'low on memory');
+
+    await close();
+
+    expect(first.close).not.toHaveBeenCalled();
+    expect(second.close).not.toHaveBeenCalled();
+  });
+
+  it('stops waiting for a channel when a block starts', async () => {
+    const { connection, first, second, close } = setUp();
+    first.close.mockReturnValue(new Promise(() => undefined));
+
+    const closed = close();
+    connection.emit('blocked', 'low on memory');
+    await closed;
+
+    expect(first.close).toHaveBeenCalledTimes(1);
+    expect(second.close).not.toHaveBeenCalled();
+  });
+
+  it.each(['unblocked', 'disconnect'])(
+    'closes the channels after a block that ended with %s',
+    async (end) => {
+      const { connection, first, second, close } = setUp();
+      connection.emit('blocked', 'low on memory');
+      connection.emit(end);
+
+      await close();
+
+      expect(first.close).toHaveBeenCalledTimes(1);
+      expect(second.close).toHaveBeenCalledTimes(1);
+    },
+  );
 });

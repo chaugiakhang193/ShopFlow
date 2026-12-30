@@ -16,6 +16,7 @@ import {
 } from '@shopflow/contracts';
 import {
   assertTopology,
+  closeChannels,
   closeRabbit,
   connectRabbit,
   consumeEvent,
@@ -173,15 +174,14 @@ export class InventoryReservedConsumer
 
   async onApplicationShutdown(): Promise<void> {
     await this.stopConsumer?.();
-    for (const channel of [this.channel, this.publishChannel]) {
-      try {
-        await channel?.close();
-      } catch (error) {
-        this.logger.warn({ err: error }, 'rabbit channel close failed');
-      }
+    if (this.connection === undefined) {
+      return;
     }
-    if (this.connection !== undefined) {
-      await closeRabbit(this.connection);
-    }
+    await closeChannels(
+      this.connection,
+      [this.channel, this.publishChannel],
+      this.logger,
+    );
+    await closeRabbit(this.connection);
   }
 }

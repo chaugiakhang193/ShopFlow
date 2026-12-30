@@ -60,3 +60,36 @@ it('limits the wait for active deliveries to ten seconds', async () => {
     vi.useRealTimers();
   }
 });
+
+it('limits the wait for the answer to its cancel to ten seconds', async () => {
+  vi.useFakeTimers();
+  const channel = {
+    consume: vi.fn(async () => ({ consumerTag: 'test' })),
+    // RabbitMQ sends no answer on a connection that it blocks.
+    cancel: vi.fn(() => new Promise(() => undefined)),
+  };
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  try {
+    const stop = await consumeEvent(
+      channel as unknown as Channel,
+      'test',
+      OrderCreated,
+      () => undefined,
+      logger,
+    );
+    let finished = false;
+    void stop().then(() => {
+      finished = true;
+    });
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(finished).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(finished).toBe(true);
+    expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+      { queue: 'test', active: 0 },
+      'rabbit consumer drain timed out',
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});

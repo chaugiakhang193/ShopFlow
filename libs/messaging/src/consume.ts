@@ -28,8 +28,9 @@ export type StopConsumer = () => Promise<void>;
  * stack in the message's log context. An ack or nack on a channel that
  * closed while the handler ran is skipped with a warning. The broker has
  * already returned the unacked delivery to the queue. The returned stop
- * function cancels the consumer and waits for active deliveries, up to ten
- * seconds, before the caller closes its channels.
+ * function cancels the consumer and waits for active deliveries. It gives
+ * up after ten seconds, and the caller closes its channels then. RabbitMQ
+ * returns the deliveries that are still active to the queue.
  */
 export async function consumeEvent<
   TEvent extends string,
@@ -72,16 +73,10 @@ export async function consumeEvent<
   );
   async function drain(): Promise<void> {
     cancelled = true;
-    try {
-      await channel.cancel(reply.consumerTag);
-    } catch (error) {
-      logger.warn({ queue, err: error }, 'rabbit consumer cancel failed');
-    }
-
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.allSettled(active),
+        cancelAndFinish(),
         new Promise<void>((resolve) => {
           timer = setTimeout(() => {
             logger.warn(
@@ -95,6 +90,17 @@ export async function consumeEvent<
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  // RabbitMQ does not answer the cancel while it blocks the connection.
+  // The limit in drain ends that wait too.
+  async function cancelAndFinish(): Promise<void> {
+    try {
+      await channel.cancel(reply.consumerTag);
+    } catch (error) {
+      logger.warn({ queue, err: error }, 'rabbit consumer cancel failed');
+    }
+    await Promise.allSettled(active);
   }
 
   return () => (stopping ??= drain());

@@ -1,5 +1,6 @@
 export {
   connectRabbit,
+  closeChannels,
   closeRabbit,
   onConnectionLoss,
   onPublisherBlocked,
