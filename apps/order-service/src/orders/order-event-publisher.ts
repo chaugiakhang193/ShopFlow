@@ -27,17 +27,21 @@ const CONFIRM_TIMEOUT_MS = 5_000;
 @Injectable()
 export class OrderEventPublisher implements OnApplicationShutdown {
   private connection: RecoveringChannelModel | undefined;
+  /** The open publish channel. It can close before its connection does. */
   private channel: ConfirmChannel | undefined;
-  private state: BrokerState = 'down';
+  private connectionState: BrokerState = 'down';
 
   constructor(
     private readonly config: ConfigService,
     @Inject(PINO_LOGGER) private readonly logger: Logger,
   ) {}
 
-  /** Orders are accepted only while this is 'up'. */
+  /**
+   * Orders are accepted only while this is 'up'. An open connection without
+   * a publish channel takes no events and counts as 'down'.
+   */
   get brokerState(): BrokerState {
-    return this.state;
+    return this.channel === undefined ? 'down' : this.connectionState;
   }
 
   /**
@@ -51,7 +55,7 @@ export class OrderEventPublisher implements OnApplicationShutdown {
     this.connection = await connectRabbitWithRecovery(options, this.logger, {
       setup: (connection) => this.openChannel(connection),
       changed: (state) => {
-        this.state = state;
+        this.connectionState = state;
       },
     });
   }
@@ -66,6 +70,9 @@ export class OrderEventPublisher implements OnApplicationShutdown {
       this.logger.warn({ err: error }, 'rabbit publish channel error');
     });
     channel.once('close', () => {
+      if (this.channel === channel) {
+        this.channel = undefined;
+      }
       // The broker can close a channel alone, for example after a publish
       // to an exchange that was deleted. Closing the connection too starts
       // the recovery, which declares the topology again. setImmediate lets
@@ -75,8 +82,10 @@ export class OrderEventPublisher implements OnApplicationShutdown {
         connection.close().catch(() => undefined);
       });
     });
-    await assertTopology(channel);
+    // Stored before the topology is declared. The channel can close right
+    // after the last answer, and the handler above has to find it then.
     this.channel = channel;
+    await assertTopology(channel);
   }
 
   /**
@@ -90,7 +99,7 @@ export class OrderEventPublisher implements OnApplicationShutdown {
   async publish(
     envelope: EventEnvelope<'order.created', OrderCreatedData>,
   ): Promise<void> {
-    if (this.channel === undefined || this.state === 'down') {
+    if (this.channel === undefined || this.connectionState === 'down') {
       throw new Error('RabbitMQ is not available');
     }
     let timer: ReturnType<typeof setTimeout> | undefined;

@@ -7,6 +7,8 @@ import {
 } from '@shopflow/messaging';
 import { startBrokerProxy, type BrokerProxy } from './broker-proxy.js';
 
+// A test that waits with RECOVERY sets its own limit above it. Vitest ends a
+// test after five seconds by default.
 const RECOVERY = { timeout: 20_000, interval: 50 };
 
 describe('connectRabbitWithRecovery against the compose RabbitMQ', () => {
@@ -63,7 +65,7 @@ describe('connectRabbitWithRecovery against the compose RabbitMQ', () => {
     expect(messages[0]).toBe('rabbit connected');
     expect(messages[1]).toBe('rabbit connection lost');
     expect(messages.at(-1)).toBe('rabbit connected');
-  });
+  }, 30_000);
 
   it('returns while the setup of the first connection is still waiting', async () => {
     const startedAt = performance.now();
@@ -92,5 +94,5 @@ describe('connectRabbitWithRecovery against the compose RabbitMQ', () => {
       'rabbit connect failed, retrying',
       'rabbit connected',
     ]);
-  });
+  }, 30_000);
 });

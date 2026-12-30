@@ -3,6 +3,7 @@ import { Test } from '@nestjs/testing';
 import type { Channel, ChannelModel } from 'amqplib';
 import { TOKEN_ISSUER } from '@shopflow/auth';
 import { createPinoLogger } from '@shopflow/common';
+import { OrderCreated } from '@shopflow/contracts';
 import {
   closeRabbit,
   connectRabbit,
@@ -26,10 +27,12 @@ import { OrderEventPublisher } from './../src/orders/order-event-publisher.js';
 // The backoff reaches seconds after a few attempts, and a loaded machine
 // adds its own delay.
 const RECOVERY = { timeout: 20_000, interval: 100 };
+// Vitest ends a test after five seconds by default, before RECOVERY does.
+const LIMIT = { timeout: 30_000 };
 
 // The order service reaches the compose RabbitMQ through a proxy that the
 // tests cut. The suite reads the queue on a direct connection.
-describe('order-service without its broker', () => {
+describe('order-service without its broker', LIMIT, () => {
   const sku = `E2E-${randomUUID().slice(0, 8).toUpperCase()}`;
   const lines: Record<string, unknown>[] = [];
   let brokerPort: string | undefined;
@@ -116,6 +119,15 @@ describe('order-service without its broker', () => {
     return rows[0].count;
   };
 
+  const waitForOutage = () =>
+    vi.waitFor(async () => {
+      await health().expect(200, {
+        status: 'degraded',
+        database: 'up',
+        broker: 'down',
+      });
+    }, RECOVERY);
+
   const waitForBroker = () =>
     vi.waitFor(async () => {
       await health().expect(200, {
@@ -171,13 +183,7 @@ describe('order-service without its broker', () => {
       const id = await placeOrder();
       lines.length = 0;
       await proxy.cut();
-      await vi.waitFor(async () => {
-        await health().expect(200, {
-          status: 'degraded',
-          database: 'up',
-          broker: 'down',
-        });
-      });
+      await waitForOutage();
       const stored = await readOrder(id).expect(200);
       expect(stored.body).toMatchObject({ id, status: 'PENDING' });
       await expectRefusal();
@@ -203,6 +209,25 @@ describe('order-service without its broker', () => {
     await placeOrder();
   });
 
+  it('reports the broker down as soon as its channel closed', async () => {
+    const publisher = app.get(OrderEventPublisher);
+    const envelope = OrderCreated.envelope({
+      orderId: randomUUID(),
+      sku,
+      quantity: 1,
+    });
+    await queueChannel.deleteExchange(ORDERS_EXCHANGE);
+    // Reads the state in the rejection handler. The connection is still
+    // open there, and only the channel is gone.
+    const state = await publisher
+      .publish(envelope)
+      .catch(() => publisher.brokerState);
+    expect(state).toBe('down');
+
+    await waitForBroker();
+    await placeOrder();
+  });
+
   it('answers when the broker does not confirm in time', async () => {
     proxy.stall();
     const unconfirmed = await checkout().expect(503);
@@ -212,11 +237,14 @@ describe('order-service without its broker', () => {
     });
     await readOrder(orderId).expect(200);
 
+    // The service notices the cut a moment later. Its old connection still
+    // counts as up until then.
     await proxy.cut();
+    await waitForOutage();
     await proxy.restore();
     await waitForBroker();
     await placeOrder();
-  }, 20_000);
+  });
 
   it('shuts down while it waits for the next attempt', async () => {
     const second = await createApp();
