@@ -376,9 +376,11 @@ empties the queue, like the `m3-stopped` and `m3-resumed` lines show.
   before its tests, and the messaging-library suite purges it after its tests. Events parked for a
   stopped-worker demo would be deleted by a test run against the same broker. The lesson uses its own Compose project and
   ports to keep the two apart.
-- A broker connection that drops mid-run is logged once and the process exits
+- At `day03-done`, a broker connection that drops mid-run is logged once and the process exits
   ([onConnectionLoss](https://github.com/chaugiakhang193/ShopFlow/blob/day03-done/libs/messaging/src/rabbit.ts#L37-L53)).
-  Nothing reconnects. A supervisor that restarts the process is outside this lesson.
+  Nothing reconnects. A supervisor that restarts the process is outside this lesson. On `main` the order
+  service connects again, and the workers still exit
+  ([When RabbitMQ is down or blocks publishers](../../README.md#when-rabbitmq-is-down-or-blocks-publishers)).
 
 Stop the lesson's stack from the lesson checkout:
 

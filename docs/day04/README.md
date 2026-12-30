@@ -478,8 +478,10 @@ and each is charged again on redelivery. The M5 lines show it with `duplicateCha
   `payment-worker.inventory-reserved`, and the order-service and messaging-library suites purge
   `inventory-worker.order-created`. A parked event meant for a demo would disappear if a suite ran
   against the same broker. The measurement scripts check queue depths, and a stray message in either
-  queue breaks those checks. The lesson uses its own Compose project and ports to keep them apart. A
-  broker connection that drops mid-run ends the process, and nothing reconnects.
+  queue breaks those checks. The lesson uses its own Compose project and ports to keep them apart.
+- At `day04-done`, a broker connection that drops mid-run ends the process, and nothing reconnects. On
+  `main` the order service connects again, and the workers still exit
+  ([When RabbitMQ is down or blocks publishers](../../README.md#when-rabbitmq-is-down-or-blocks-publishers)).
 
 Stop the lesson's stack from the lesson checkout:
 
