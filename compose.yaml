@@ -33,9 +33,17 @@ services:
       # `docker compose down` from leaving an anonymous volume behind.
       - rabbitmq-data:/var/lib/rabbitmq
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      # rabbitmq-diagnostics runs as root here and creates the Erlang cookie when
+      # the file is missing. The broker runs as the user rabbitmq and exits when
+      # root owns the cookie. The first checks fail until the broker created it.
+      # On a busy machine rabbitmq-diagnostics takes longer than five seconds.
+      test:
+        [
+          "CMD-SHELL",
+          "test -s /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q ping",
+        ]
       interval: 10s
-      timeout: 5s
+      timeout: 15s
       retries: 10
 
 volumes:
