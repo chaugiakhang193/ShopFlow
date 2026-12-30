@@ -27,7 +27,7 @@ import { OrderEventPublisher } from './../src/orders/order-event-publisher.js';
 // The backoff reaches seconds after a few attempts, and a loaded machine
 // adds its own delay.
 const RECOVERY = { timeout: 20_000, interval: 100 };
-// Vitest ends a test after five seconds by default, before RECOVERY does.
+// RECOVERY waits longer than testTimeout in vitest.config.e2e.ts allows.
 const LIMIT = { timeout: 30_000 };
 
 // The order service reaches the compose RabbitMQ through a proxy that the
