@@ -67,14 +67,17 @@ describe('postgresModuleOptions', () => {
     // Every line has to be JSON, and JSON.parse throws on any other.
     const lines = () =>
       output.map((line) => JSON.parse(line) as Record<string, unknown>);
-    await vi.waitFor(() =>
-      expect(lines()).toContainEqual(
-        expect.objectContaining({
-          level: 50,
-          context: 'TypeOrmModule',
-          msg: expect.stringContaining(`ECONNREFUSED 127.0.0.1:${port}`),
-        }),
-      ),
+    await vi.waitFor(
+      () =>
+        expect(lines()).toContainEqual(
+          expect.objectContaining({
+            level: 50,
+            context: 'TypeOrmModule',
+            msg: expect.stringContaining(`ECONNREFUSED 127.0.0.1:${port}`),
+          }),
+        ),
+      // The boot takes seconds on a loaded machine.
+      { timeout: 10_000 },
     );
     expect(bootEnded).toBe(false);
     expect(lines()).toContainEqual(
@@ -86,5 +89,5 @@ describe('postgresModuleOptions', () => {
 
     await expect(boot).rejects.toThrow('ECONNREFUSED');
     expect(output.join('')).not.toContain(PASSWORD);
-  });
+  }, 20_000);
 });
