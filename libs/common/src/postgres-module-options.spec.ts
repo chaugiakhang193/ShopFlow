@@ -41,53 +41,58 @@ describe('postgresModuleOptions', () => {
     vi.unstubAllEnvs();
   });
 
-  it('names the server and the reason in the log while the boot still waits', async () => {
-    const port = await findClosedPort();
-    vi.stubEnv('LOG_LEVEL', 'info');
-    vi.stubEnv('POSTGRES_HOST', '127.0.0.1');
-    vi.stubEnv('POSTGRES_PORT', String(port));
-    vi.stubEnv('POSTGRES_USER', 'shopflow');
-    vi.stubEnv('POSTGRES_PASSWORD', PASSWORD);
-    vi.stubEnv('POSTGRES_DB', 'orders');
-    const output: string[] = [];
-    const logger = await createStartupLogger('order-service', {
-      write: (line: string) => output.push(line),
-    });
+  // Node tries every address of localhost and reports one error for all.
+  it.each(['127.0.0.1', 'localhost'])(
+    'names %s and the reason in the log while the boot still waits',
+    async (host) => {
+      const port = await findClosedPort();
+      vi.stubEnv('LOG_LEVEL', 'info');
+      vi.stubEnv('POSTGRES_HOST', host);
+      vi.stubEnv('POSTGRES_PORT', String(port));
+      vi.stubEnv('POSTGRES_USER', 'shopflow');
+      vi.stubEnv('POSTGRES_PASSWORD', PASSWORD);
+      vi.stubEnv('POSTGRES_DB', 'orders');
+      const output: string[] = [];
+      const logger = await createStartupLogger('order-service', {
+        write: (line: string) => output.push(line),
+      });
 
-    let bootEnded = false;
-    const boot = NestFactory.createApplicationContext(PostgresOnlyModule, {
-      logger,
-      abortOnError: false,
-    }).finally(() => {
-      bootEnded = true;
-    });
-    // The rejection is asserted at the end of the test.
-    boot.catch(() => undefined);
+      let bootEnded = false;
+      const boot = NestFactory.createApplicationContext(PostgresOnlyModule, {
+        logger,
+        abortOnError: false,
+      }).finally(() => {
+        bootEnded = true;
+      });
+      // The rejection is asserted at the end of the test.
+      boot.catch(() => undefined);
 
-    // Every line has to be JSON, and JSON.parse throws on any other.
-    const lines = () =>
-      output.map((line) => JSON.parse(line) as Record<string, unknown>);
-    await vi.waitFor(
-      () =>
-        expect(lines()).toContainEqual(
-          expect.objectContaining({
-            level: 50,
-            context: 'TypeOrmModule',
-            msg: expect.stringContaining(`ECONNREFUSED 127.0.0.1:${port}`),
-          }),
-        ),
-      // The boot takes seconds on a loaded machine.
-      { timeout: 10_000 },
-    );
-    expect(bootEnded).toBe(false);
-    expect(lines()).toContainEqual(
-      expect.objectContaining({
-        level: 30,
-        msg: `connecting to Postgres at 127.0.0.1:${port}, database orders`,
-      }),
-    );
+      // Every line has to be JSON, and JSON.parse throws on any other.
+      const lines = () =>
+        output.map((line) => JSON.parse(line) as Record<string, unknown>);
+      await vi.waitFor(
+        () =>
+          expect(lines()).toContainEqual(
+            expect.objectContaining({
+              level: 50,
+              context: 'TypeOrmModule',
+              msg: expect.stringContaining(`ECONNREFUSED 127.0.0.1:${port}`),
+            }),
+          ),
+        // The boot takes seconds on a loaded machine.
+        { timeout: 10_000 },
+      );
+      expect(bootEnded).toBe(false);
+      expect(lines()).toContainEqual(
+        expect.objectContaining({
+          level: 30,
+          msg: `connecting to Postgres at ${host}:${port}, database orders`,
+        }),
+      );
 
-    await expect(boot).rejects.toThrow('ECONNREFUSED');
-    expect(output.join('')).not.toContain(PASSWORD);
-  }, 20_000);
+      await expect(boot).rejects.toThrow('ECONNREFUSED');
+      expect(output.join('')).not.toContain(PASSWORD);
+    },
+    20_000,
+  );
 });
